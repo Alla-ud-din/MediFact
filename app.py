@@ -51,127 +51,150 @@ def get_connection():
         conn.close()
 
 
-def initialize_database():
-    """
-    Create missing tables and indexes.
-    Existing patient, prescription, dose-event, and history records
-    are preserved. No existing tables are dropped.
-    """
+# def initialize_database():
+#     """
+#     Create missing tables and indexes.
+#     Existing patient, prescription, dose-event, and history records
+#     are preserved. No existing tables are dropped.
+#     """
 
-    with get_connection() as conn:
+#     with get_connection() as conn:
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS patients (
-                patient_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                full_name TEXT NOT NULL,
-                date_of_birth TEXT,
-                gender TEXT,
-                blood_group TEXT,
-                phone TEXT,
-                email TEXT,
-                allergies TEXT,
-                medical_conditions TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+#         conn.execute("""
+#             CREATE TABLE IF NOT EXISTS patients (
+#                 patient_id INTEGER PRIMARY KEY AUTOINCREMENT,
+#                 full_name TEXT NOT NULL,
+#                 date_of_birth TEXT,
+#                 gender TEXT,
+#                 blood_group TEXT,
+#                 phone TEXT,
+#                 email TEXT,
+#                 allergies TEXT,
+#                 medical_conditions TEXT,
+#                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
+#             )
+#         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS prescriptions (
-                prescription_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                patient_id INTEGER NOT NULL,
-                Doctor_name TEXT,
-                prescription_date TEXT,
-                medicine_name TEXT NOT NULL,
-                prescribed_dose TEXT,
-                frequency TEXT,
-                duration TEXT,
-                instructions TEXT,
-                original_text TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (patient_id)
-                    REFERENCES patients(patient_id)
-                    ON DELETE CASCADE
-            )
-        """)
+#         conn.execute("""
+#             CREATE TABLE IF NOT EXISTS prescriptions (
+#                 prescription_id INTEGER PRIMARY KEY AUTOINCREMENT,
+#                 patient_id INTEGER NOT NULL,
+#                 Doctor_name TEXT,
+#                 prescription_date TEXT,
+#                 medicine_name TEXT NOT NULL,
+#                 prescribed_dose TEXT,
+#                 frequency TEXT,
+#                 duration TEXT,
+#                 instructions TEXT,
+#                 original_text TEXT,
+#                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+#                 FOREIGN KEY (patient_id)
+#                     REFERENCES patients(patient_id)
+#                     ON DELETE CASCADE
+#             )
+#         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS dose_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                prescription_id INTEGER NOT NULL,
-                patient_id INTEGER NOT NULL,
-                event_date TEXT,
-                event_time TEXT,
-                status TEXT,
-                notes TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (prescription_id)
-                    REFERENCES prescriptions(prescription_id)
-                    ON DELETE CASCADE,
-                FOREIGN KEY (patient_id)
-                    REFERENCES patients(patient_id)
-                    ON DELETE CASCADE
-            )
-        """)
+#         conn.execute("""
+#             CREATE TABLE IF NOT EXISTS dose_events (
+#                 event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+#                 prescription_id INTEGER NOT NULL,
+#                 patient_id INTEGER NOT NULL,
+#                 event_date TEXT,
+#                 event_time TEXT,
+#                 status TEXT,
+#                 notes TEXT,
+#                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+#                 FOREIGN KEY (prescription_id)
+#                     REFERENCES prescriptions(prescription_id)
+#                     ON DELETE CASCADE,
+#                 FOREIGN KEY (patient_id)
+#                     REFERENCES patients(patient_id)
+#                     ON DELETE CASCADE
+#             )
+#         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS history (
-                history_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                patient_id INTEGER NOT NULL,
-                event_date TEXT,
-                category TEXT,
-                description TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (patient_id)
-                    REFERENCES patients(patient_id)
-                    ON DELETE CASCADE
-            )
-        """)
+#         conn.execute("""
+#             CREATE TABLE IF NOT EXISTS history (
+#                 history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+#                 patient_id INTEGER NOT NULL,
+#                 event_date TEXT,
+#                 category TEXT,
+#                 description TEXT,
+#                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+#                 FOREIGN KEY (patient_id)
+#                     REFERENCES patients(patient_id)
+#                     ON DELETE CASCADE
+#             )
+#         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS audit_log (
-                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                action TEXT NOT NULL,
-                details TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+#         conn.execute("""
+#             CREATE TABLE IF NOT EXISTS audit_log (
+#                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+#                 action TEXT NOT NULL,
+#                 details TEXT,
+#                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
+#             )
+#         """)
 
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_patient_name
-            ON patients(full_name)
-        """)
+#         conn.execute("""
+#             CREATE INDEX IF NOT EXISTS idx_patient_name
+#             ON patients(full_name)
+#         """)
 
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_prescription_patient
-            ON prescriptions(patient_id)
-        """)
+#         conn.execute("""
+#             CREATE INDEX IF NOT EXISTS idx_prescription_patient
+#             ON prescriptions(patient_id)
+#         """)
 
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_dose_patient
-            ON dose_events(patient_id)
-        """)
+#         conn.execute("""
+#             CREATE INDEX IF NOT EXISTS idx_dose_patient
+#             ON dose_events(patient_id)
+#         """)
 
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_history_patient
-            ON history(patient_id)
-        """)
+#         conn.execute("""
+#             CREATE INDEX IF NOT EXISTS idx_history_patient
+#             ON history(patient_id)
+#         """)
 
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_prescription_date
-            ON prescriptions(prescription_date)
-        """)
+#         conn.execute("""
+#             CREATE INDEX IF NOT EXISTS idx_prescription_date
+#             ON prescriptions(prescription_date)
+#         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS app_metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
+#         conn.execute("""
+#             CREATE TABLE IF NOT EXISTS app_metadata (
+#                 key TEXT PRIMARY KEY,
+#                 value TEXT
+#             )
+#         """)
 
-        conn.execute("""
-            INSERT OR IGNORE INTO app_metadata (key, value)
-            VALUES ('app_version', ?)
-        """, (APP_VERSION,))
+#         conn.execute("""
+#             INSERT OR IGNORE INTO app_metadata (key, value)
+#             VALUES ('app_version', ?)
+#         """, (APP_VERSION,))
+with get_connection() as conn:
+
+    tables = conn.execute("""
+        SELECT name
+        FROM sqlite_master
+        WHERE type = 'table'
+    """).fetchall()
+
+    st.subheader("Database Diagnostic")
+
+    for table in tables:
+
+        table_name = table["name"]
+
+        st.write(f"Table: {table_name}")
+
+        columns = conn.execute(
+            f"PRAGMA table_info({table_name})"
+        ).fetchall()
+
+        st.write([
+            dict(column) for column in columns
+        ])
 
 
 def log_action(action, details=""):

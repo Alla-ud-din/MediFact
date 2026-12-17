@@ -175,66 +175,211 @@ def log_history(patient_id, category, description):
     ))
 
 
+
+
+
 # =====================================================
-# CUSTOM DESIGN
+# MEDIFACT THEME ENGINE
 # =====================================================
 
-st.markdown("""
+if "theme" not in st.session_state:
+    st.session_state.theme = "Light"
+
+# Theme selection
+with st.sidebar:
+    st.divider()
+    st.markdown("### Appearance")
+
+    theme_choice = st.segmented_control(
+        "Select theme",
+        options=["Light", "Dark"],
+        default=st.session_state.theme,
+        key="theme_selector"
+    )
+
+    if theme_choice:
+        st.session_state.theme = theme_choice
+
+dark_mode = st.session_state.theme == "Dark"
+
+if dark_mode:
+    COLORS = {
+        "background": "#0B1220",
+        "sidebar": "#101C2D",
+        "surface": "#162438",
+        "surface2": "#1D3047",
+        "text": "#E7EEF8",
+        "muted": "#9AADC2",
+        "primary": "#20C6B7",
+        "border": "#2A3B50",
+        "input": "#162438"
+    }
+else:
+    COLORS = {
+        "background": "#F3F7FB",
+        "sidebar": "#102A43",
+        "surface": "#FFFFFF",
+        "surface2": "#EAF2F8",
+        "text": "#18344D",
+        "muted": "#627D98",
+        "primary": "#078B83",
+        "border": "#DCE6EF",
+        "input": "#FFFFFF"
+    }
+
+st.markdown(f"""
 <style>
-    .stApp {
-        background-color: #F5F8FC;
-    }
 
-    [data-testid="stSidebar"] {
-        background-color: #102A43;
-    }
+@import url(
+'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap'
+);
 
-    [data-testid="stSidebar"] * {
-        color: #FFFFFF;
-    }
+:root {{
+    color-scheme: {"dark" if dark_mode else "light"};
+}}
 
-    .brand {
-        font-size: 30px;
-        font-weight: 800;
-        color: #147D92;
-        letter-spacing: -1px;
-    }
+html, body, [class*="css"] {{
+    font-family: 'Inter', sans-serif;
+}}
 
-    .subtitle {
-        color: #627D98;
-        font-size: 14px;
-        margin-bottom: 20px;
-    }
+.stApp {{
+    background: {COLORS["background"]};
+    color: {COLORS["text"]};
+}}
 
-    .section-title {
-        color: #123B5D;
-        font-weight: 700;
-    }
+[data-testid="stHeader"] {{
+    background: {COLORS["background"]};
+}}
 
-    div[data-testid="stMetric"] {
-        background: white;
-        padding: 18px;
-        border-radius: 12px;
-        border: 1px solid #E2E8F0;
-    }
+[data-testid="stSidebar"] {{
+    background: {COLORS["sidebar"]};
+    border-right: 1px solid {COLORS["border"]};
+}}
 
-    .notice {
-        background: #EAF4FA;
-        padding: 12px;
-        border-radius: 8px;
-        color: #244A63;
-        font-size: 13px;
-    }
+[data-testid="stSidebar"] * {{
+    color: #FFFFFF;
+}}
+
+[data-testid="stSidebar"] [data-baseweb="tab-list"] {{
+    background: transparent;
+}}
+
+.main .block-container {{
+    padding-top: 2.5rem;
+    padding-bottom: 3rem;
+    max-width: 1450px;
+}}
+
+h1, h2, h3, h4, p, label {{
+    color: {COLORS["text"]};
+}}
+
+h1 {{
+    font-weight: 800 !important;
+    letter-spacing: -1.2px;
+}}
+
+h2, h3 {{
+    font-weight: 700 !important;
+    letter-spacing: -0.5px;
+}}
+
+.brand {{
+    font-size: 38px;
+    font-weight: 800;
+    letter-spacing: -1.5px;
+    color: {COLORS["primary"]};
+}}
+
+.subtitle {{
+    color: {COLORS["muted"]};
+    font-size: 15px;
+    margin-bottom: 25px;
+}}
+
+[data-testid="stMetric"] {{
+    background: {COLORS["surface"]};
+    padding: 22px;
+    border-radius: 16px;
+    border: 1px solid {COLORS["border"]};
+    box-shadow: 0 3px 12px rgba(0,0,0,0.04);
+}}
+
+[data-testid="stMetricLabel"] {{
+    color: {COLORS["muted"]};
+    font-weight: 600;
+}}
+
+[data-testid="stMetricValue"] {{
+    color: {COLORS["text"]};
+    font-weight: 800;
+}}
+
+div[data-testid="stForm"],
+div[data-testid="stVerticalBlockBorderWrapper"] {{
+    background: {COLORS["surface"]};
+    border: 1px solid {COLORS["border"]};
+    border-radius: 16px;
+    padding: 14px;
+}}
+
+div[data-baseweb="input"] > div,
+div[data-baseweb="select"] > div,
+div[data-baseweb="textarea"] > div {{
+    background: {COLORS["input"]};
+    border-color: {COLORS["border"]};
+    border-radius: 10px;
+}}
+
+input, textarea {{
+    color: {COLORS["text"]} !important;
+}}
+
+.stButton > button,
+.stFormSubmitButton > button {{
+    background: {COLORS["primary"]};
+    color: #FFFFFF;
+    border: none;
+    border-radius: 10px;
+    padding: 0.6rem 1rem;
+    font-weight: 700;
+    transition: all 0.2s ease;
+}}
+
+.stButton > button:hover,
+.stFormSubmitButton > button:hover {{
+    filter: brightness(1.1);
+    color: #FFFFFF;
+    border: none;
+}}
+
+[data-testid="stDataFrame"] {{
+    border: 1px solid {COLORS["border"]};
+    border-radius: 12px;
+    overflow: hidden;
+}}
+
+hr {{
+    border-color: {COLORS["border"]};
+}}
+
+[data-testid="stAlert"] {{
+    border-radius: 12px;
+}}
+
 </style>
 """, unsafe_allow_html=True)
 
 
+
+
 # =====================================================
-# SIDEBAR
+# SIDEBAR NAVIGATION
 # =====================================================
 
 st.sidebar.markdown("## 🏥 MediFact")
 st.sidebar.caption("Healthcare Information Workspace")
+
 st.sidebar.divider()
 
 pages = [
@@ -252,7 +397,7 @@ page = st.sidebar.radio("MAIN MENU", pages)
 
 st.sidebar.divider()
 st.sidebar.caption("MediFact Prototype v1.0")
-st.sidebar.caption("Recordkeeping and tracking only")
+
 
 
 # =====================================================

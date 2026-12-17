@@ -51,12 +51,12 @@ def get_connection():
         conn.close()
 
 
-# def initialize_database():
-#     """
-#     Create missing tables and indexes.
-#     Existing patient, prescription, dose-event, and history records
-#     are preserved. No existing tables are dropped.
-#     """
+def initialize_database():
+    """
+    Create missing tables and indexes.
+    Existing patient, prescription, dose-event, and history records
+    are preserved. No existing tables are dropped.
+    """
 
 #     with get_connection() as conn:
 
@@ -172,29 +172,29 @@ def get_connection():
 #             INSERT OR IGNORE INTO app_metadata (key, value)
 #             VALUES ('app_version', ?)
 #         """, (APP_VERSION,))
-with get_connection() as conn:
-
-    tables = conn.execute("""
-        SELECT name
-        FROM sqlite_master
-        WHERE type = 'table'
-    """).fetchall()
-
-    st.subheader("Database Diagnostic")
-
-    for table in tables:
-
-        table_name = table["name"]
-
-        st.write(f"Table: {table_name}")
-
-        columns = conn.execute(
-            f"PRAGMA table_info({table_name})"
-        ).fetchall()
-
-        st.write([
-            dict(column) for column in columns
-        ])
+    with get_connection() as conn:
+    
+        tables = conn.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+        """).fetchall()
+    
+        st.subheader("Database Diagnostic")
+    
+        for table in tables:
+    
+            table_name = table["name"]
+    
+            st.write(f"Table: {table_name}")
+    
+            columns = conn.execute(
+                f"PRAGMA table_info({table_name})"
+            ).fetchall()
+    
+            st.write([
+                dict(column) for column in columns
+            ])
 
 
 def log_action(action, details=""):

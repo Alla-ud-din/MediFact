@@ -1,10 +1,12 @@
 
-import sqlite3
-import io
-import zipfile
-import tempfile
 import os
-import html
+import io
+import csv
+import sqlite3
+import shutil
+import tempfile
+import zipfile
+import uuid
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -14,7 +16,7 @@ import streamlit as st
 
 
 # ============================================================
-# 1. APPLICATION CONFIGURATION
+# MEDIFACT CONFIGURATION
 # ============================================================
 
 st.set_page_config(
@@ -24,18 +26,142 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+APP_NAME = "MediFact"
+APP_VERSION = "4.0"
+
 APP_DIR = Path(__file__).resolve().parent
-DB_PATH = APP_DIR / "medifact.db"
-APP_VERSION = "3.0"
+DB_PATH = Path(
+    os.getenv("MEDIFACT_DB_PATH", str(APP_DIR / "medifact.db"))
+)
+
+# Create the database directory if it does not already exist.
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+NOW = lambda: datetime.now().isoformat(timespec="seconds")
+NEW_ID = lambda prefix: f"{prefix}-{uuid.uuid4().hex[:10].upper()}"
 
 
 # ============================================================
-# 2. DATABASE CONNECTION
+# THEME
+# ============================================================
+
+if "theme" not in st.session_state:
+    st.session_state.theme = "Dark"
+
+theme = st.session_state.theme
+
+if theme == "Dark":
+    BG = "#0E1117"
+    PANEL = "#171B24"
+    CARD = "#1C2330"
+    TEXT = "#F0F2F6"
+    MUTED = "#AAB3C2"
+    BORDER = "#303846"
+    ACCENT = "#55A6FF"
+else:
+    BG = "#F4F7FB"
+    PANEL = "#FFFFFF"
+    CARD = "#FFFFFF"
+    TEXT = "#172033"
+    MUTED = "#64748B"
+    BORDER = "#DCE3ED"
+    ACCENT = "#1769AA"
+
+st.markdown(
+    f"""
+    <style>
+    .stApp {{
+        background: {BG};
+        color: {TEXT};
+    }}
+
+    [data-testid="stSidebar"] {{
+        background: {PANEL};
+        border-right: 1px solid {BORDER};
+    }}
+
+    [data-testid="stHeader"] {{
+        background: {BG};
+    }}
+
+    h1, h2, h3, h4, p, label {{
+        color: {TEXT};
+    }}
+
+    .muted {{
+        color: {MUTED};
+        font-size: 0.88rem;
+    }}
+
+    .metric-card {{
+        background: {CARD};
+        border: 1px solid {BORDER};
+        border-radius: 13px;
+        padding: 18px;
+        min-height: 112px;
+    }}
+
+    .metric-label {{
+        color: {MUTED};
+        font-size: 0.88rem;
+    }}
+
+    .metric-value {{
+        color: {TEXT};
+        font-size: 1.8rem;
+        font-weight: 700;
+        margin-top: 7px;
+    }}
+
+    .section-card {{
+        background: {CARD};
+        border: 1px solid {BORDER};
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 12px;
+    }}
+
+    .app-footer {{
+        border-top: 1px solid {BORDER};
+        margin-top: 35px;
+        padding-top: 15px;
+        color: {MUTED};
+        font-size: 0.8rem;
+    }}
+
+    div[data-testid="stMetric"] {{
+        background: {CARD};
+        border: 1px solid {BORDER};
+        border-radius: 12px;
+        padding: 15px;
+    }}
+
+    .stButton > button {{
+        border-radius: 8px;
+        font-weight: 600;
+    }}
+
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ============================================================
+# DATABASE CONNECTION
 # ============================================================
 
 @contextmanager
 def get_connection():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    """
+    Open a SQLite connection, enable foreign keys,
+    commit on success and roll back on failure.
+    """
+    conn = sqlite3.connect(
+        str(DB_PATH),
+        timeout=30,
+        check_same_thread=False,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -50,47 +176,35 @@ def get_connection():
         conn.close()
 
 
-def table_columns(conn, table):
-    rows = conn.execute(
-        f'PRAGMA table_info("{table}")'
-    ).fetchall()
+def table_exists(conn, table_name):
+    result = conn.execute(
+        """
+        SELECT name
+        FROM sqlite_master
+        WHERE type = 'table' AND name = ?
+        """,
+        (table_name,),
+    ).fetchone()
 
-    return {row["name"].lower(): row["name"] for row in rows}
+    return result is not None
 
 
-def ensure_columns(conn, table, definitions):
-    """
-    Add missing columns without deleting existing records.
-    New columns are nullable to remain compatible with old rows.
-    """
-
-    existing = table_columns(conn, table)
-
-    for column, definition in definitions.items():
-        if column.lower() not in existing:
-            conn.execute(
-                f'ALTER TABLE "{table}" '
-                f'ADD COLUMN "{column}" {definition}'
-            )
-
+# ============================================================
+# DATABASE INITIALIZATION
+# ============================================================
 
 def initialize_database():
     """
-    Create the MediFact database and migrate older schemas.
-
-    Existing records are preserved.
-    No existing application tables are dropped.
+    Creates medifact.db automatically if it does not exist.
+    Creates all MediFact tables and indexes.
+    No existing database or manual migration is required.
     """
 
     with get_connection() as conn:
 
-        # ----------------------------------------------------
-        # PATIENTS
-        # ----------------------------------------------------
-
         conn.execute("""
             CREATE TABLE IF NOT EXISTS patients (
-                patient_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                patient_id TEXT PRIMARY KEY,
                 full_name TEXT NOT NULL,
                 date_of_birth TEXT,
                 gender TEXT,
@@ -99,373 +213,302 @@ def initialize_database():
                 email TEXT,
                 allergies TEXT,
                 medical_conditions TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                notes TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
         """)
-
-        ensure_columns(conn, "patients", {
-            "full_name": "TEXT",
-            "date_of_birth": "TEXT",
-            "gender": "TEXT",
-            "blood_group": "TEXT",
-            "phone": "TEXT",
-            "email": "TEXT",
-            "allergies": "TEXT",
-            "medical_conditions": "TEXT",
-            "created_at": "TEXT",
-        })
-
-        patient_cols = table_columns(conn, "patients")
-
-        # Migrate old name column if it exists.
-        if "name" in patient_cols:
-            conn.execute("""
-                UPDATE patients
-                SET full_name = name
-                WHERE full_name IS NULL OR full_name = ''
-            """)
-
-        # ----------------------------------------------------
-        # PRESCRIPTIONS
-        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS prescriptions (
-                prescription_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                patient_id INTEGER NOT NULL,
-                Doctor_name TEXT,
+                prescription_id TEXT PRIMARY KEY,
+                patient_id TEXT NOT NULL,
                 prescription_date TEXT,
-                medicine_name TEXT NOT NULL,
-                prescribed_dose TEXT,
-                frequency TEXT,
-                duration TEXT,
-                instructions TEXT,
+                prescriber TEXT,
+                source TEXT,
                 original_text TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                attachment_reference TEXT,
+                status TEXT NOT NULL DEFAULT 'recorded',
+                notes TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+
                 FOREIGN KEY (patient_id)
                     REFERENCES patients(patient_id)
+                    ON DELETE RESTRICT
             )
         """)
 
-        ensure_columns(conn, "prescriptions", {
-            "patient_id": "INTEGER",
-            "Doctor_name": "TEXT",
-            "prescription_date": "TEXT",
-            "medicine_name": "TEXT",
-            "prescribed_dose": "TEXT",
-            "frequency": "TEXT",
-            "duration": "TEXT",
-            "instructions": "TEXT",
-            "original_text": "TEXT",
-            "created_at": "TEXT",
-        })
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS medications (
+                medication_id TEXT PRIMARY KEY,
+                prescription_id TEXT NOT NULL,
+                medicine_name TEXT NOT NULL,
+                strength_text TEXT,
+                dose_text TEXT,
+                route TEXT,
+                frequency TEXT,
+                duration_text TEXT,
+                start_date TEXT,
+                end_date TEXT,
+                instructions TEXT,
+                verification_status TEXT NOT NULL DEFAULT 'unverified',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
 
-        rx_cols = table_columns(conn, "prescriptions")
-
-        # Support older clinician_name schema.
-        if "clinician_name" in rx_cols:
-            conn.execute("""
-                UPDATE prescriptions
-                SET Doctor_name = clinician_name
-                WHERE Doctor_name IS NULL OR Doctor_name = ''
-            """)
-
-        # ----------------------------------------------------
-        # MEDICATION TRACKING
-        # ----------------------------------------------------
+                FOREIGN KEY (prescription_id)
+                    REFERENCES prescriptions(prescription_id)
+                    ON DELETE RESTRICT
+            )
+        """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS dose_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                prescription_id INTEGER NOT NULL,
-                patient_id INTEGER NOT NULL,
-                event_date TEXT,
-                event_time TEXT,
-                status TEXT,
+                dose_event_id TEXT PRIMARY KEY,
+                medication_id TEXT NOT NULL,
+                scheduled_at TEXT,
+                recorded_at TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (
+                        status IN (
+                            'taken',
+                            'skipped',
+                            'missed',
+                            'not recorded'
+                        )
+                    ),
                 notes TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (prescription_id)
-                    REFERENCES prescriptions(prescription_id),
-                FOREIGN KEY (patient_id)
-                    REFERENCES patients(patient_id)
+
+                FOREIGN KEY (medication_id)
+                    REFERENCES medications(medication_id)
+                    ON DELETE RESTRICT
             )
         """)
-
-        ensure_columns(conn, "dose_events", {
-            "prescription_id": "INTEGER",
-            "patient_id": "INTEGER",
-            "event_date": "TEXT",
-            "event_time": "TEXT",
-            "status": "TEXT",
-            "notes": "TEXT",
-            "created_at": "TEXT",
-        })
-
-        # ----------------------------------------------------
-        # MEDICAL HISTORY
-        # ----------------------------------------------------
 
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS history (
-                history_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                patient_id INTEGER NOT NULL,
-                event_date TEXT,
-                category TEXT,
-                description TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            CREATE TABLE IF NOT EXISTS history_events (
+                event_id TEXT PRIMARY KEY,
+                patient_id TEXT NOT NULL,
+                event_date TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                description TEXT NOT NULL,
+                source TEXT,
+                created_at TEXT NOT NULL,
+
                 FOREIGN KEY (patient_id)
                     REFERENCES patients(patient_id)
+                    ON DELETE RESTRICT
             )
         """)
 
-        ensure_columns(conn, "history", {
-            "patient_id": "INTEGER",
-            "event_date": "TEXT",
-            "category": "TEXT",
-            "description": "TEXT",
-            "created_at": "TEXT",
-        })
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS safety_flags (
+                flag_id TEXT PRIMARY KEY,
+                patient_id TEXT NOT NULL,
+                prescription_id TEXT,
+                medication_id TEXT,
+                rule_id TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                explanation TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'review required',
+                created_at TEXT NOT NULL,
+                reviewed_by TEXT,
+                reviewed_at TEXT,
 
-        # ----------------------------------------------------
-        # AUDIT LOG
-        # ----------------------------------------------------
+                FOREIGN KEY (patient_id)
+                    REFERENCES patients(patient_id)
+                    ON DELETE RESTRICT,
+
+                FOREIGN KEY (prescription_id)
+                    REFERENCES prescriptions(prescription_id)
+                    ON DELETE RESTRICT,
+
+                FOREIGN KEY (medication_id)
+                    REFERENCES medications(medication_id)
+                    ON DELETE RESTRICT
+            )
+        """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 action TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT,
                 details TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL
             )
         """)
-
-        ensure_columns(conn, "audit_log", {
-            "action": "TEXT",
-            "details": "TEXT",
-            "created_at": "TEXT",
-        })
-
-        # ----------------------------------------------------
-        # APPLICATION METADATA
-        # ----------------------------------------------------
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS app_metadata (
                 key TEXT PRIMARY KEY,
-                value TEXT
+                value TEXT NOT NULL
             )
         """)
 
+        # Indexes for common searches and relationships.
         conn.execute("""
-            INSERT OR IGNORE INTO app_metadata (key, value)
-            VALUES ('app_version', ?)
-        """, (APP_VERSION,))
-
-        # ----------------------------------------------------
-        # REPAIR NULL TIMESTAMPS
-        # ----------------------------------------------------
-
-        for table in [
-            "patients",
-            "prescriptions",
-            "dose_events",
-            "history",
-            "audit_log",
-        ]:
-            conn.execute(f"""
-                UPDATE "{table}"
-                SET created_at = CURRENT_TIMESTAMP
-                WHERE created_at IS NULL OR created_at = ''
-            """)
-
-        # ----------------------------------------------------
-        # INDEXES
-        # ----------------------------------------------------
-
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_patient_name
+            CREATE INDEX IF NOT EXISTS idx_patients_name
             ON patients(full_name)
         """)
 
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_prescription_patient
+            CREATE INDEX IF NOT EXISTS idx_prescriptions_patient
             ON prescriptions(patient_id)
         """)
 
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_dose_patient
-            ON dose_events(patient_id)
+            CREATE INDEX IF NOT EXISTS idx_medications_prescription
+            ON medications(prescription_id)
         """)
 
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_history_patient
-            ON history(patient_id)
+            CREATE INDEX IF NOT EXISTS idx_dose_events_medication
+            ON dose_events(medication_id)
         """)
 
         conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_prescription_date
-            ON prescriptions(prescription_date)
+            CREATE INDEX IF NOT EXISTS idx_history_patient_date
+            ON history_events(patient_id, event_date)
         """)
 
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_safety_patient
+            ON safety_flags(patient_id)
+        """)
 
-# ============================================================
-# 3. DATABASE INITIALIZATION
-# ============================================================
+        conn.execute("""
+            INSERT INTO app_metadata (key, value)
+            VALUES ('schema_version', '1')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """)
 
+        conn.execute("""
+            INSERT INTO app_metadata (key, value)
+            VALUES ('app_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (APP_VERSION,))
+
+
+# IMPORTANT:
+# This call creates the database file and tables before the UI loads.
 try:
     initialize_database()
-except Exception as e:
+except Exception as exc:
     st.error("MediFact could not initialize its database.")
-    st.exception(e)
+    st.exception(exc)
     st.stop()
 
 
 # ============================================================
-# 4. DATABASE HELPERS
+# DATABASE HELPERS
 # ============================================================
 
-def insert_record(table, values):
-    """
-    Insert a record using only columns that exist in the
-    current database. Supports older column aliases.
-    """
-
-    allowed_tables = {
-        "patients",
-        "prescriptions",
-        "dose_events",
-        "history",
-        "audit_log",
-    }
-
-    if table not in allowed_tables:
-        raise ValueError("Invalid table.")
-
-    values = dict(values)
-
-    values.setdefault(
-        "created_at",
-        datetime.now().isoformat(timespec="seconds")
-    )
-
+def execute(sql, params=()):
     with get_connection() as conn:
+        cursor = conn.execute(sql, params)
+        return cursor.lastrowid
 
-        columns = table_columns(conn, table)
 
-        # Support older patient name column.
-        if table == "patients":
-            if "name" in columns and "full_name" in values:
-                values["name"] = values["full_name"]
+def fetch_one(sql, params=()):
+    with get_connection() as conn:
+        row = conn.execute(sql, params).fetchone()
+        return dict(row) if row else None
 
-        # Support both clinician naming conventions.
-        if table == "prescriptions":
-            if "clinician_name" in columns:
-                values["clinician_name"] = values.get(
-                    "Doctor_name", ""
-                )
 
-        selected = {
-            columns[key.lower()]: value
-            for key, value in values.items()
-            if key.lower() in columns
-        }
+def fetch_all(sql, params=()):
+    with get_connection() as conn:
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
 
-        if not selected:
-            raise ValueError(
-                f"No compatible columns found for {table}."
+
+def dataframe(sql, params=()):
+    with get_connection() as conn:
+        return pd.read_sql_query(sql, conn, params=params)
+
+
+def log_action(action, entity_type, entity_id=None, details=None):
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_log (
+                action, entity_type, entity_id, details, created_at
             )
-
-        names = list(selected.keys())
-        placeholders = ", ".join(["?"] * len(names))
-
-        sql = (
-            f'INSERT INTO "{table}" '
-            f'({", ".join(chr(34) + name + chr(34) for name in names)}) '
-            f'VALUES ({placeholders})'
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                action,
+                entity_type,
+                entity_id,
+                details,
+                NOW(),
+            ),
         )
 
-        cursor = conn.execute(sql, list(selected.values()))
 
-        return cursor.lastrowid
-
-
-def execute_query(query, params=()):
-    with get_connection() as conn:
-        cursor = conn.execute(query, params)
-        return cursor.lastrowid
+def clear_data_state():
+    st.cache_data.clear()
 
 
-def query_df(query, params=()):
-    with get_connection() as conn:
-        return pd.read_sql_query(query, conn, params=params)
-
-
-def log_action(action, details=""):
-    insert_record(
-        "audit_log",
-        {
-            "action": action,
-            "details": details,
-        }
-    )
-
-
-def get_patients():
-    return query_df("""
-        SELECT *
+def patient_options():
+    patients = fetch_all("""
+        SELECT patient_id, full_name
         FROM patients
-        ORDER BY full_name COLLATE NOCASE
+        ORDER BY full_name
     """)
 
-
-def get_patient(patient_id):
-    result = query_df(
-        "SELECT * FROM patients WHERE patient_id = ?",
-        (patient_id,)
-    )
-
-    return None if result.empty else result.iloc[0]
+    return {
+        f"{p['full_name']} ({p['patient_id']})": p["patient_id"]
+        for p in patients
+    }
 
 
-def get_prescriptions(patient_id):
-    return query_df("""
-        SELECT *
-        FROM prescriptions
-        WHERE patient_id = ?
-        ORDER BY prescription_date DESC, prescription_id DESC
-    """, (patient_id,))
-
-
-def get_dose_events(patient_id):
-    return query_df("""
+def prescription_options():
+    rows = fetch_all("""
         SELECT
-            d.*,
-            p.medicine_name,
-            p.prescribed_dose
-        FROM dose_events d
-        LEFT JOIN prescriptions p
-            ON d.prescription_id = p.prescription_id
-        WHERE d.patient_id = ?
-        ORDER BY d.event_date DESC, d.event_time DESC, d.event_id DESC
-    """, (patient_id,))
+            pr.prescription_id,
+            pr.prescription_date,
+            p.full_name,
+            pr.prescriber
+        FROM prescriptions pr
+        JOIN patients p ON p.patient_id = pr.patient_id
+        ORDER BY pr.created_at DESC
+    """)
+
+    return {
+        (
+            f"{r['full_name']} | "
+            f"{r['prescription_date'] or 'Undated'} | "
+            f"{r['prescriber'] or 'Prescriber not recorded'} | "
+            f"{r['prescription_id']}"
+        ): r["prescription_id"]
+        for r in rows
+    }
 
 
-def get_history(patient_id):
-    return query_df("""
-        SELECT *
-        FROM history
-        WHERE patient_id = ?
-        ORDER BY event_date DESC, history_id DESC
-    """, (patient_id,))
+def medication_options():
+    rows = fetch_all("""
+        SELECT
+            m.medication_id,
+            m.medicine_name,
+            p.full_name,
+            pr.prescription_id
+        FROM medications m
+        JOIN prescriptions pr
+            ON pr.prescription_id = m.prescription_id
+        JOIN patients p
+            ON p.patient_id = pr.patient_id
+        ORDER BY m.created_at DESC
+    """)
 
-
-def patient_label(patient_id):
-    patient = get_patient(patient_id)
-
-    if patient is None:
-        return f"Patient ID: {patient_id}"
-
-    return f"{patient['full_name']} (ID: {patient_id})"
+    return {
+        (
+            f"{r['full_name']} | {r['medicine_name']} | "
+            f"{r['medication_id']}"
+        ): r["medication_id"]
+        for r in rows
+    }
 
 
 def calculate_age(dob):
@@ -473,190 +516,76 @@ def calculate_age(dob):
         return "Not recorded"
 
     try:
-        birth_date = date.fromisoformat(str(dob))
+        birth = date.fromisoformat(dob)
         today = date.today()
+        age = today.year - birth.year
 
-        age = today.year - birth_date.year
-
-        if (today.month, today.day) < (
-            birth_date.month,
-            birth_date.day
-        ):
+        if (today.month, today.day) < (birth.month, birth.day):
             age -= 1
 
-        return f"{age} years"
-
+        return age
     except (ValueError, TypeError):
+        return "Unknown"
+
+
+def format_date(value):
+    if not value:
         return "Not recorded"
 
+    try:
+        return date.fromisoformat(str(value)[:10]).strftime("%d %b %Y")
+    except ValueError:
+        return str(value)
 
-def show_empty_message(message):
-    st.info(message)
+
+def show_metric(label, value, caption=""):
+    st.markdown(
+        f"""
+        <div class="metric-card">
+            <div class="metric-label">{label}</div>
+            <div class="metric-value">{value}</div>
+            <div class="muted">{caption}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-def render_timeline(history_df):
-    for _, item in history_df.iterrows():
-
-        category = html.escape(
-            str(item.get("category") or "Event")
-        )
-
-        event_date = html.escape(
-            str(item.get("event_date") or "Date not recorded")
-        )
-
-        description = html.escape(
-            str(item.get("description") or "")
-        )
-
-        st.markdown(
-            f"""
-            <div class="mf-card">
-                <strong>{category}</strong>
-                <div class="mf-muted">{event_date}</div>
-                <p>{description}</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+def patient_name(patient_id):
+    result = fetch_one(
+        "SELECT full_name FROM patients WHERE patient_id = ?",
+        (patient_id,),
+    )
+    return result["full_name"] if result else "Unknown patient"
 
 
 # ============================================================
-# 5. THEME
-# ============================================================
-
-if "theme" not in st.session_state:
-    st.session_state.theme = "Dark"
-
-theme = st.session_state.theme
-
-if theme == "Dark":
-    BG = "#0B1120"
-    PANEL = "#111C2E"
-    INPUT = "#17243A"
-    TEXT = "#E8EEF8"
-    MUTED = "#9BAAC0"
-    BORDER = "#26364F"
-    ACCENT = "#38BDF8"
-else:
-    BG = "#F4F7FB"
-    PANEL = "#FFFFFF"
-    INPUT = "#F0F4F9"
-    TEXT = "#172033"
-    MUTED = "#637083"
-    BORDER = "#DCE4EE"
-    ACCENT = "#087EA4"
-
-
-st.markdown(f"""
-<style>
-    .stApp {{
-        background-color: {BG};
-        color: {TEXT};
-    }}
-
-    [data-testid="stSidebar"] {{
-        background-color: {PANEL};
-        border-right: 1px solid {BORDER};
-    }}
-
-    [data-testid="stHeader"] {{
-        background-color: {BG};
-    }}
-
-    h1, h2, h3, h4, p, label, span {{
-        color: {TEXT};
-    }}
-
-    [data-testid="stMetric"] {{
-        background-color: {PANEL};
-        border: 1px solid {BORDER};
-        padding: 18px;
-        border-radius: 12px;
-    }}
-
-    [data-testid="stMetricValue"] {{
-        color: {ACCENT};
-    }}
-
-    [data-testid="stMetricLabel"] {{
-        color: {MUTED};
-    }}
-
-    .stTextInput input,
-    .stTextArea textarea,
-    .stNumberInput input,
-    .stDateInput input,
-    .stSelectbox div[data-baseweb="select"],
-    .stTimeInput input {{
-        background-color: {INPUT};
-        color: {TEXT};
-        border-radius: 8px;
-    }}
-
-    .stButton button {{
-        border-radius: 8px;
-        font-weight: 600;
-    }}
-
-    div[data-testid="stForm"] {{
-        background-color: {PANEL};
-        border: 1px solid {BORDER};
-        border-radius: 12px;
-        padding: 18px;
-    }}
-
-    .mf-card {{
-        background-color: {PANEL};
-        border: 1px solid {BORDER};
-        padding: 18px;
-        border-radius: 12px;
-        margin-bottom: 12px;
-    }}
-
-    .mf-muted {{
-        color: {MUTED};
-        font-size: 0.88rem;
-    }}
-
-    hr {{
-        border-color: {BORDER};
-    }}
-
-    [data-testid="stDataFrame"] {{
-        border: 1px solid {BORDER};
-        border-radius: 10px;
-    }}
-</style>
-""", unsafe_allow_html=True)
-
-
-# ============================================================
-# 6. SIDEBAR NAVIGATION
+# SIDEBAR / NAVIGATION
 # ============================================================
 
 with st.sidebar:
-
     st.markdown("# ✚ MediFact")
     st.caption("Healthcare Information Management")
+
     st.divider()
 
-    selected_theme = st.radio(
-        "Appearance",
+    st.markdown("### Appearance")
+
+    theme_choice = st.selectbox(
+        "Interface theme",
         ["Dark", "Light"],
-        index=["Dark", "Light"].index(theme),
-        horizontal=True,
-        key="appearance_choice",
+        index=0 if st.session_state.theme == "Dark" else 1,
+        label_visibility="collapsed",
     )
 
-    if selected_theme != theme:
-        st.session_state.theme = selected_theme
+    if theme_choice != st.session_state.theme:
+        st.session_state.theme = theme_choice
         st.rerun()
 
     st.divider()
 
     page = st.radio(
-        "MAIN MENU",
+        "Navigation",
         [
             "Dashboard",
             "Patient Directory",
@@ -667,1538 +596,1775 @@ with st.sidebar:
             "Safety Review",
             "Data Management",
         ],
+        label_visibility="collapsed",
     )
 
     st.divider()
 
     st.caption(f"Version {APP_VERSION}")
-    st.caption("Prototype — Synthetic data only")
+    st.caption("Prototype environment")
 
 
 # ============================================================
-# 7. COMMON PAGE HEADER
+# DASHBOARD
 # ============================================================
 
-def page_header(title, subtitle=None):
-    st.title(title)
+def render_dashboard():
 
-    if subtitle:
-        st.caption(subtitle)
+    st.title("Dashboard")
+    st.caption("Overview of the MediFact information system.")
 
-    st.divider()
+    patients_count = fetch_one(
+        "SELECT COUNT(*) AS total FROM patients"
+    )["total"]
 
+    prescriptions_count = fetch_one(
+        "SELECT COUNT(*) AS total FROM prescriptions"
+    )["total"]
 
-# ============================================================
-# 8. DASHBOARD
-# ============================================================
+    medications_count = fetch_one(
+        "SELECT COUNT(*) AS total FROM medications"
+    )["total"]
 
-if page == "Dashboard":
-
-    page_header(
-        "Dashboard",
-        "Overview of the MediFact healthcare information system."
-    )
-
-    patients = get_patients()
-
-    prescriptions = query_df(
-        "SELECT * FROM prescriptions"
-    )
-
-    dose_events = query_df(
-        "SELECT * FROM dose_events"
-    )
-
-    history = query_df(
-        "SELECT * FROM history"
-    )
+    flags_count = fetch_one("""
+        SELECT COUNT(*) AS total
+        FROM safety_flags
+        WHERE status = 'review required'
+    """)["total"]
 
     c1, c2, c3, c4 = st.columns(4)
 
-    c1.metric("Total Patients", len(patients))
-    c2.metric("Prescription Records", len(prescriptions))
-    c3.metric("Medication Events", len(dose_events))
-    c4.metric("History Entries", len(history))
+    with c1:
+        show_metric("Patients", patients_count, "Registered profiles")
 
-    st.subheader("Recently Registered Patients")
-
-    if not patients.empty:
-
-        recent = patients.sort_values(
-            "created_at",
-            ascending=False,
-            na_position="last"
-        ).head(5)
-
-        display_columns = [
-            "patient_id",
-            "full_name",
-            "date_of_birth",
-            "gender",
-            "phone",
-            "created_at",
-        ]
-
-        st.dataframe(
-            recent[display_columns],
-            use_container_width=True,
-            hide_index=True,
+    with c2:
+        show_metric(
+            "Prescriptions",
+            prescriptions_count,
+            "Recorded prescriptions",
         )
 
-    else:
-        show_empty_message("No patients have been registered yet.")
-
-    st.subheader("Recent Prescription Records")
-
-    if not prescriptions.empty:
-
-        recent_rx = prescriptions.merge(
-            patients[["patient_id", "full_name"]],
-            on="patient_id",
-            how="left",
+    with c3:
+        show_metric(
+            "Medicines",
+            medications_count,
+            "Recorded medication entries",
         )
 
-        recent_rx = recent_rx.sort_values(
-            "created_at",
-            ascending=False,
-            na_position="last"
-        ).head(5)
-
-        st.dataframe(
-            recent_rx[
-                [
-                    "full_name",
-                    "medicine_name",
-                    "prescribed_dose",
-                    "frequency",
-                    "prescription_date",
-                ]
-            ],
-            use_container_width=True,
-            hide_index=True,
+    with c4:
+        show_metric(
+            "Review flags",
+            flags_count,
+            "Require review",
         )
 
-    else:
-        show_empty_message("No prescription records available.")
+    st.divider()
 
-    st.info(
-        "MediFact organizes healthcare information. "
-        "It does not diagnose conditions or prescribe medicines."
+    left, right = st.columns([1.4, 1])
+
+    with left:
+        st.subheader("Recently registered patients")
+
+        recent = dataframe("""
+            SELECT
+                patient_id AS 'Patient ID',
+                full_name AS 'Patient Name',
+                date_of_birth AS 'Date of Birth',
+                phone AS 'Phone',
+                created_at AS 'Registered'
+            FROM patients
+            ORDER BY created_at DESC
+            LIMIT 8
+        """)
+
+        if recent.empty:
+            st.info("No patients have been registered yet.")
+        else:
+            st.dataframe(
+                recent,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    with right:
+        st.subheader("Recent activity")
+
+        activity = dataframe("""
+            SELECT
+                action AS Action,
+                entity_type AS Type,
+                details AS Details,
+                created_at AS Time
+            FROM audit_log
+            ORDER BY log_id DESC
+            LIMIT 8
+        """)
+
+        if activity.empty:
+            st.info("No activity recorded yet.")
+        else:
+            st.dataframe(
+                activity,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    st.divider()
+
+    st.subheader("Database status")
+
+    st.success(
+        f"Database initialized successfully: `{DB_PATH.name}`"
     )
+
+    st.caption(f"Database location: {DB_PATH}")
 
 
 # ============================================================
-# 9. REGISTER PATIENT
+# PATIENT DIRECTORY
 # ============================================================
 
-elif page == "Register Patient":
+def render_patient_directory():
 
-    page_header(
-        "Register New Patient",
-        "Create a patient profile."
+    st.title("Patient Directory")
+    st.caption("Search, review and update patient profiles.")
+
+    search = st.text_input(
+        "Search by patient name, ID or phone number",
+        placeholder="Enter a name, patient ID or phone number",
     )
 
-    with st.form("register_patient_form"):
+    if search.strip():
+        term = f"%{search.strip()}%"
 
-        st.subheader("Personal Information")
+        patients = dataframe("""
+            SELECT
+                patient_id AS 'Patient ID',
+                full_name AS 'Full Name',
+                date_of_birth AS 'Date of Birth',
+                gender AS 'Gender',
+                phone AS 'Phone',
+                blood_group AS 'Blood Group'
+            FROM patients
+            WHERE full_name LIKE ?
+               OR patient_id LIKE ?
+               OR phone LIKE ?
+            ORDER BY full_name
+        """, (term, term, term))
+    else:
+        patients = dataframe("""
+            SELECT
+                patient_id AS 'Patient ID',
+                full_name AS 'Full Name',
+                date_of_birth AS 'Date of Birth',
+                gender AS 'Gender',
+                phone AS 'Phone',
+                blood_group AS 'Blood Group'
+            FROM patients
+            ORDER BY full_name
+        """)
 
-        col1, col2 = st.columns(2)
+    st.dataframe(
+        patients,
+        use_container_width=True,
+        hide_index=True,
+    )
 
-        with col1:
+    if patients.empty:
+        st.info("No matching patient records found.")
+        return
 
-            full_name = st.text_input("Full Name *")
+    st.divider()
+    st.subheader("Patient profile")
+
+    options = patient_options()
+
+    selected_label = st.selectbox(
+        "Select a patient",
+        list(options.keys()),
+    )
+
+    selected_id = options[selected_label]
+
+    p = fetch_one(
+        "SELECT * FROM patients WHERE patient_id = ?",
+        (selected_id,),
+    )
+
+    if not p:
+        st.error("Patient record not found.")
+        return
+
+    a, b, c = st.columns(3)
+
+    a.metric("Patient ID", p["patient_id"])
+    b.metric("Age", calculate_age(p["date_of_birth"]))
+    c.metric("Blood group", p["blood_group"] or "Not recorded")
+
+    st.markdown(f"### {p['full_name']}")
+
+    details_left, details_right = st.columns(2)
+
+    with details_left:
+        st.write("**Date of birth:**", p["date_of_birth"] or "Not recorded")
+        st.write("**Gender:**", p["gender"] or "Not recorded")
+        st.write("**Phone:**", p["phone"] or "Not recorded")
+        st.write("**Email:**", p["email"] or "Not recorded")
+
+    with details_right:
+        st.write("**Blood group:**", p["blood_group"] or "Not recorded")
+        st.write("**Allergies:**", p["allergies"] or "Not recorded")
+        st.write(
+            "**Medical conditions:**",
+            p["medical_conditions"] or "Not recorded",
+        )
+        st.write("**Notes:**", p["notes"] or "None recorded")
+
+    st.divider()
+
+    with st.expander("Edit patient information"):
+        with st.form("edit_patient_form"):
+
+            name = st.text_input(
+                "Full name",
+                value=p["full_name"],
+            )
+
+            dob = st.date_input(
+                "Date of birth",
+                value=(
+                    date.fromisoformat(p["date_of_birth"])
+                    if p["date_of_birth"]
+                    else date(2000, 1, 1)
+                ),
+            )
+
+            gender_options = [
+                "Not specified",
+                "Male",
+                "Female",
+                "Other",
+            ]
+
+            gender_index = (
+                gender_options.index(p["gender"])
+                if p["gender"] in gender_options
+                else 0
+            )
 
             gender = st.selectbox(
                 "Gender",
-                ["Not specified", "Male", "Female", "Other"]
+                gender_options,
+                index=gender_index,
             )
 
-            blood_group = st.selectbox(
-                "Blood Group",
-                [
-                    "Not specified",
-                    "A+", "A-", "B+", "B-",
-                    "AB+", "AB-", "O+", "O-",
-                ],
-            )
-
-        with col2:
-
-            dob_known = st.checkbox(
-                "Date of birth is known"
-            )
-
-            dob = None
-
-            if dob_known:
-                dob = st.date_input(
-                    "Date of Birth",
-                    value=date(2000, 1, 1),
-                    min_value=date(1900, 1, 1),
-                    max_value=date.today(),
-                )
-
-            phone = st.text_input("Phone Number")
-            email = st.text_input("Email Address")
-
-        st.divider()
-        st.subheader("Medical Information")
-
-        allergies = st.text_area(
-            "Known Allergies",
-            placeholder="Enter documented allergy information."
-        )
-
-        conditions = st.text_area(
-            "Existing Medical Conditions",
-            placeholder="Enter documented conditions."
-        )
-
-        submitted = st.form_submit_button(
-            "Register Patient",
-            type="primary",
-            use_container_width=True,
-        )
-
-    if submitted:
-
-        if not full_name.strip():
-            st.error("Patient name is required.")
-
-        else:
-
-            try:
-
-                patient_id = insert_record(
-                    "patients",
-                    {
-                        "full_name": full_name.strip(),
-                        "date_of_birth": (
-                            dob.isoformat() if dob else None
-                        ),
-                        "gender": gender,
-                        "blood_group": blood_group,
-                        "phone": phone.strip(),
-                        "email": email.strip(),
-                        "allergies": allergies.strip(),
-                        "medical_conditions": conditions.strip(),
-                    }
-                )
-
-                insert_record(
-                    "history",
-                    {
-                        "patient_id": patient_id,
-                        "event_date": date.today().isoformat(),
-                        "category": "Registration",
-                        "description": (
-                            "Patient registered in MediFact."
-                        ),
-                    }
-                )
-
-                log_action(
-                    "Patient registered",
-                    f"Patient ID: {patient_id}"
-                )
-
-                st.success(
-                    f"Patient registered successfully. "
-                    f"Patient ID: {patient_id}"
-                )
-
-            except Exception as e:
-                st.error("Patient registration failed.")
-                st.exception(e)
-
-
-# ============================================================
-# 10. PATIENT DIRECTORY
-# ============================================================
-
-elif page == "Patient Directory":
-
-    page_header(
-        "Patient Directory",
-        "Search patients and access their complete information workspace."
-    )
-
-    patients = get_patients()
-
-    if patients.empty:
-
-        show_empty_message(
-            "No patient records found. Register a patient first."
-        )
-
-    else:
-
-        search = st.text_input(
-            "Search by name, patient ID, or phone number",
-            placeholder="Enter search term..."
-        )
-
-        filtered = patients.copy()
-
-        if search.strip():
-
-            term = search.strip().lower()
-
-            filtered = filtered[
-                filtered["full_name"].fillna("").str.lower().str.contains(
-                    term, na=False
-                )
-                |
-                filtered["patient_id"].astype(str).str.contains(
-                    term, na=False
-                )
-                |
-                filtered["phone"].fillna("").str.lower().str.contains(
-                    term, na=False
-                )
+            blood_options = [
+                "Not recorded",
+                "A+",
+                "A-",
+                "B+",
+                "B-",
+                "AB+",
+                "AB-",
+                "O+",
+                "O-",
             ]
 
-        st.caption(f"{len(filtered)} patient(s) found.")
-
-        if filtered.empty:
-
-            show_empty_message("No matching patients found.")
-
-        else:
-
-            selected_id = st.selectbox(
-                "Select a patient",
-                filtered["patient_id"].tolist(),
-                format_func=patient_label,
+            blood_index = (
+                blood_options.index(p["blood_group"])
+                if p["blood_group"] in blood_options
+                else 0
             )
 
-            patient = get_patient(selected_id)
-
-            st.divider()
-
-            st.subheader(patient["full_name"])
-
-            a, b, c, d = st.columns(4)
-
-            a.metric("Patient ID", patient["patient_id"])
-            b.metric(
-                "Age",
-                calculate_age(patient["date_of_birth"])
-            )
-            c.metric(
-                "Gender",
-                patient["gender"] or "Not recorded"
-            )
-            d.metric(
-                "Blood Group",
-                patient["blood_group"] or "Not recorded"
+            blood = st.selectbox(
+                "Blood group",
+                blood_options,
+                index=blood_index,
             )
 
-            tabs = st.tabs([
-                "Overview",
-                "Prescriptions",
-                "Medication Tracking",
-                "Medical History",
-                "Edit Profile",
-            ])
+            phone = st.text_input("Phone", value=p["phone"] or "")
+            email = st.text_input("Email", value=p["email"] or "")
 
-            # OVERVIEW
+            allergies = st.text_area(
+                "Allergies",
+                value=p["allergies"] or "",
+                help="Enter documented information. Use 'None documented' only when confirmed.",
+            )
 
-            with tabs[0]:
+            conditions = st.text_area(
+                "Medical conditions",
+                value=p["medical_conditions"] or "",
+            )
 
-                st.subheader("Contact Information")
+            notes = st.text_area(
+                "Additional notes",
+                value=p["notes"] or "",
+            )
 
-                col1, col2 = st.columns(2)
+            submitted = st.form_submit_button(
+                "Save changes",
+                type="primary",
+            )
 
-                col1.write(
-                    f"**Phone:** {patient['phone'] or 'Not recorded'}"
-                )
-
-                col2.write(
-                    f"**Email:** {patient['email'] or 'Not recorded'}"
-                )
-
-                st.divider()
-
-                st.subheader("Allergies")
-
-                st.write(
-                    patient["allergies"]
-                    if patient["allergies"]
-                    else "Not recorded."
-                )
-
-                st.subheader("Medical Conditions")
-
-                st.write(
-                    patient["medical_conditions"]
-                    if patient["medical_conditions"]
-                    else "Not recorded."
-                )
-
-                st.divider()
-
-                rx = get_prescriptions(selected_id)
-                events = get_dose_events(selected_id)
-                history_df = get_history(selected_id)
-
-                x1, x2, x3 = st.columns(3)
-
-                x1.metric("Prescriptions", len(rx))
-                x2.metric("Medication Events", len(events))
-                x3.metric("History Entries", len(history_df))
-
-                st.caption(
-                    "A missing record does not establish that a "
-                    "patient has no relevant medical history."
-                )
-
-            # PRESCRIPTIONS
-
-            with tabs[1]:
-
-                st.subheader("Prescription Records")
-
-                rx = get_prescriptions(selected_id)
-
-                if rx.empty:
-
-                    show_empty_message(
-                        "No prescriptions recorded for this patient."
-                    )
-
+            if submitted:
+                if not name.strip():
+                    st.error("Patient name is required.")
                 else:
+                    with get_connection() as conn:
+                        conn.execute("""
+                            UPDATE patients
+                            SET
+                                full_name = ?,
+                                date_of_birth = ?,
+                                gender = ?,
+                                blood_group = ?,
+                                phone = ?,
+                                email = ?,
+                                allergies = ?,
+                                medical_conditions = ?,
+                                notes = ?,
+                                updated_at = ?
+                            WHERE patient_id = ?
+                        """, (
+                            name.strip(),
+                            dob.isoformat(),
+                            None if gender == "Not specified" else gender,
+                            None if blood == "Not recorded" else blood,
+                            phone.strip() or None,
+                            email.strip() or None,
+                            allergies.strip() or None,
+                            conditions.strip() or None,
+                            notes.strip() or None,
+                            NOW(),
+                            selected_id,
+                        ))
 
-                    st.dataframe(
-                        rx[
-                            [
-                                "prescription_id",
-                                "prescription_date",
-                                "Doctor_name",
-                                "medicine_name",
-                                "prescribed_dose",
-                                "frequency",
-                                "duration",
-                                "instructions",
-                            ]
-                        ],
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-            # MEDICATION TRACKING
-
-            with tabs[2]:
-
-                st.subheader("Medication Tracking Records")
-
-                events = get_dose_events(selected_id)
-
-                if events.empty:
-
-                    show_empty_message(
-                        "No medication tracking records found."
-                    )
-
-                else:
-
-                    st.dataframe(
-                        events[
-                            [
-                                "event_date",
-                                "event_time",
-                                "medicine_name",
-                                "prescribed_dose",
-                                "status",
-                                "notes",
-                            ]
-                        ],
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-            # MEDICAL HISTORY
-
-            with tabs[3]:
-
-                st.subheader("Medical History Timeline")
-
-                history_df = get_history(selected_id)
-
-                if history_df.empty:
-
-                    show_empty_message(
-                        "No medical history entries found."
-                    )
-
-                else:
-                    render_timeline(history_df)
-
-            # EDIT PROFILE
-
-            with tabs[4]:
-
-                st.subheader("Update Patient Information")
-
-                with st.form(f"edit_patient_{selected_id}"):
-
-                    edit_name = st.text_input(
-                        "Full Name",
-                        value=patient["full_name"] or "",
-                    )
-
-                    edit_dob_known = st.checkbox(
-                        "Date of birth is recorded",
-                        value=bool(patient["date_of_birth"]),
-                    )
-
-                    edit_dob = None
-
-                    if edit_dob_known:
-
-                        try:
-                            existing_dob = date.fromisoformat(
-                                str(patient["date_of_birth"])
+                        conn.execute("""
+                            INSERT INTO audit_log (
+                                action, entity_type, entity_id,
+                                details, created_at
                             )
-                        except (ValueError, TypeError):
-                            existing_dob = date(2000, 1, 1)
+                            VALUES (?, ?, ?, ?, ?)
+                        """, (
+                            "Updated",
+                            "Patient",
+                            selected_id,
+                            "Patient profile updated",
+                            NOW(),
+                        ))
 
-                        edit_dob = st.date_input(
-                            "Date of Birth",
-                            value=existing_dob,
-                            min_value=date(1900, 1, 1),
-                            max_value=date.today(),
+                    clear_data_state()
+                    st.success("Patient profile updated.")
+                    st.rerun()
+
+    st.divider()
+
+    st.subheader("Related records")
+
+    rx_count = fetch_one("""
+        SELECT COUNT(*) AS total
+        FROM prescriptions
+        WHERE patient_id = ?
+    """, (selected_id,))["total"]
+
+    history_count = fetch_one("""
+        SELECT COUNT(*) AS total
+        FROM history_events
+        WHERE patient_id = ?
+    """, (selected_id,))["total"]
+
+    st.write(f"Prescriptions: **{rx_count}**")
+    st.write(f"Medical history events: **{history_count}**")
+
+
+# ============================================================
+# REGISTER PATIENT
+# ============================================================
+
+def render_register_patient():
+
+    st.title("Register Patient")
+    st.caption("Create a new patient profile.")
+
+    with st.form("register_patient_form"):
+
+        full_name = st.text_input("Full name *")
+
+        dob = st.date_input(
+            "Date of birth",
+            value=None,
+            min_value=date(1900, 1, 1),
+            max_value=date.today(),
+        )
+
+        gender = st.selectbox(
+            "Gender",
+            [
+                "Not specified",
+                "Male",
+                "Female",
+                "Other",
+            ],
+        )
+
+        blood_group = st.selectbox(
+            "Blood group",
+            [
+                "Not recorded",
+                "A+",
+                "A-",
+                "B+",
+                "B-",
+                "AB+",
+                "AB-",
+                "O+",
+                "O-",
+            ],
+        )
+
+        phone = st.text_input("Phone number")
+        email = st.text_input("Email address")
+
+        allergies = st.text_area(
+            "Documented allergies",
+            help="Leave blank if information is unknown or not recorded.",
+        )
+
+        conditions = st.text_area("Medical conditions")
+        notes = st.text_area("Additional notes")
+
+        submitted = st.form_submit_button(
+            "Register patient",
+            type="primary",
+        )
+
+        if submitted:
+
+            if not full_name.strip():
+                st.error("Full name is required.")
+
+            else:
+                patient_id = NEW_ID("PAT")
+                timestamp = NOW()
+
+                with get_connection() as conn:
+
+                    conn.execute("""
+                        INSERT INTO patients (
+                            patient_id,
+                            full_name,
+                            date_of_birth,
+                            gender,
+                            blood_group,
+                            phone,
+                            email,
+                            allergies,
+                            medical_conditions,
+                            notes,
+                            created_at,
+                            updated_at
                         )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        patient_id,
+                        full_name.strip(),
+                        dob.isoformat() if dob else None,
+                        None if gender == "Not specified" else gender,
+                        None if blood_group == "Not recorded" else blood_group,
+                        phone.strip() or None,
+                        email.strip() or None,
+                        allergies.strip() or None,
+                        conditions.strip() or None,
+                        notes.strip() or None,
+                        timestamp,
+                        timestamp,
+                    ))
 
-                    gender_options = [
-                        "Not specified",
-                        "Male",
-                        "Female",
-                        "Other",
-                    ]
+                    conn.execute("""
+                        INSERT INTO history_events (
+                            event_id,
+                            patient_id,
+                            event_date,
+                            event_type,
+                            description,
+                            source,
+                            created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        NEW_ID("HIS"),
+                        patient_id,
+                        date.today().isoformat(),
+                        "Registration",
+                        "Patient profile created.",
+                        "MediFact",
+                        timestamp,
+                    ))
 
-                    current_gender = (
-                        patient["gender"]
-                        if patient["gender"] in gender_options
-                        else "Not specified"
-                    )
+                    conn.execute("""
+                        INSERT INTO audit_log (
+                            action, entity_type, entity_id,
+                            details, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (
+                        "Created",
+                        "Patient",
+                        patient_id,
+                        "New patient registered",
+                        timestamp,
+                    ))
 
-                    edit_gender = st.selectbox(
-                        "Gender",
-                        gender_options,
-                        index=gender_options.index(current_gender),
-                    )
+                clear_data_state()
 
-                    blood_options = [
-                        "Not specified",
-                        "A+", "A-", "B+", "B-",
-                        "AB+", "AB-", "O+", "O-",
-                    ]
-
-                    current_blood = (
-                        patient["blood_group"]
-                        if patient["blood_group"] in blood_options
-                        else "Not specified"
-                    )
-
-                    edit_blood = st.selectbox(
-                        "Blood Group",
-                        blood_options,
-                        index=blood_options.index(current_blood),
-                    )
-
-                    edit_phone = st.text_input(
-                        "Phone",
-                        value=patient["phone"] or "",
-                    )
-
-                    edit_email = st.text_input(
-                        "Email",
-                        value=patient["email"] or "",
-                    )
-
-                    edit_allergies = st.text_area(
-                        "Allergies",
-                        value=patient["allergies"] or "",
-                    )
-
-                    edit_conditions = st.text_area(
-                        "Medical Conditions",
-                        value=patient["medical_conditions"] or "",
-                    )
-
-                    save_profile = st.form_submit_button(
-                        "Save Changes",
-                        type="primary",
-                        use_container_width=True,
-                    )
-
-                if save_profile:
-
-                    if not edit_name.strip():
-
-                        st.error("Patient name cannot be empty.")
-
-                    else:
-
-                        try:
-
-                            with get_connection() as conn:
-
-                                patient_columns = table_columns(
-                                    conn, "patients"
-                                )
-
-                                updates = {
-                                    "full_name": edit_name.strip(),
-                                    "date_of_birth": (
-                                        edit_dob.isoformat()
-                                        if edit_dob else None
-                                    ),
-                                    "gender": edit_gender,
-                                    "blood_group": edit_blood,
-                                    "phone": edit_phone.strip(),
-                                    "email": edit_email.strip(),
-                                    "allergies": edit_allergies.strip(),
-                                    "medical_conditions": (
-                                        edit_conditions.strip()
-                                    ),
-                                }
-
-                                if "name" in patient_columns:
-                                    updates["name"] = edit_name.strip()
-
-                                updates = {
-                                    patient_columns[k.lower()]: v
-                                    for k, v in updates.items()
-                                    if k.lower() in patient_columns
-                                }
-
-                                assignments = ", ".join(
-                                    f'"{k}" = ?'
-                                    for k in updates
-                                )
-
-                                conn.execute(
-                                    f"""
-                                    UPDATE patients
-                                    SET {assignments}
-                                    WHERE patient_id = ?
-                                    """,
-                                    list(updates.values()) + [selected_id],
-                                )
-
-                            log_action(
-                                "Patient profile updated",
-                                f"Patient ID: {selected_id}"
-                            )
-
-                            st.success("Patient profile updated.")
-                            st.rerun()
-
-                        except Exception as e:
-                            st.error("Could not update patient profile.")
-                            st.exception(e)
+                st.success(
+                    f"Patient registered successfully. Patient ID: {patient_id}"
+                )
 
 
 # ============================================================
-# 11. PRESCRIPTIONS
+# PRESCRIPTIONS
 # ============================================================
 
-elif page == "Prescriptions":
+def render_prescriptions():
 
-    page_header(
-        "Prescriptions",
-        "Record Doctor-issued prescription information."
+    st.title("Prescriptions")
+    st.caption(
+        "Record prescription information and the medicines written on it."
     )
 
-    patients = get_patients()
+    tab1, tab2, tab3 = st.tabs([
+        "Add prescription",
+        "Add medicine",
+        "Prescription records",
+    ])
 
-    if patients.empty:
+    with tab1:
 
-        show_empty_message(
-            "Register a patient before adding prescriptions."
-        )
+        patients = patient_options()
 
-    else:
+        if not patients:
+            st.info("Register a patient before adding a prescription.")
 
-        patient_id = st.selectbox(
-            "Select Patient",
-            patients["patient_id"].tolist(),
-            format_func=patient_label,
-        )
+        else:
+            with st.form("add_prescription_form"):
 
-        st.subheader("Add Prescription Record")
-
-        with st.form("prescription_form"):
-
-            col1, col2 = st.columns(2)
-
-            with col1:
-
-                doctor = st.text_input("Doctor Name")
+                patient_label_value = st.selectbox(
+                    "Patient",
+                    list(patients.keys()),
+                )
 
                 prescription_date = st.date_input(
-                    "Prescription Date",
+                    "Prescription date",
                     value=date.today(),
                 )
 
-                medicine_name = st.text_input("Medicine Name *")
-
-                prescribed_dose = st.text_input(
-                    "Prescribed Dose",
-                    placeholder="Enter exactly as written by Doctor",
+                prescriber = st.text_input("Prescriber / doctor")
+                source = st.text_input(
+                    "Source",
+                    placeholder="e.g. Hospital, clinic, paper prescription",
                 )
 
-            with col2:
-
-                frequency = st.text_input(
-                    "Frequency",
-                    placeholder="Enter Doctor's instructions",
+                original_text = st.text_area(
+                    "Original prescription wording",
+                    help="Preserve the wording as supplied. Do not infer missing details.",
                 )
 
-                duration = st.text_input(
-                    "Duration",
-                    placeholder="Enter prescribed duration",
+                notes = st.text_area("Additional notes")
+
+                submitted = st.form_submit_button(
+                    "Save prescription",
+                    type="primary",
                 )
 
-                instructions = st.text_area(
-                    "Additional Instructions"
-                )
+                if submitted:
 
-            original_text = st.text_area(
-                "Original Prescription Text",
-                placeholder="Optional: record the original wording."
-            )
+                    prescription_id = NEW_ID("RX")
+                    patient_id = patients[patient_label_value]
+                    timestamp = NOW()
 
-            save_rx = st.form_submit_button(
-                "Save Prescription",
-                type="primary",
-                use_container_width=True,
-            )
+                    with get_connection() as conn:
 
-        if save_rx:
+                        conn.execute("""
+                            INSERT INTO prescriptions (
+                                prescription_id,
+                                patient_id,
+                                prescription_date,
+                                prescriber,
+                                source,
+                                original_text,
+                                attachment_reference,
+                                status,
+                                notes,
+                                created_at,
+                                updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            prescription_id,
+                            patient_id,
+                            prescription_date.isoformat(),
+                            prescriber.strip() or None,
+                            source.strip() or None,
+                            original_text.strip() or None,
+                            None,
+                            "recorded",
+                            notes.strip() or None,
+                            timestamp,
+                            timestamp,
+                        ))
 
-            if not medicine_name.strip():
+                        conn.execute("""
+                            INSERT INTO audit_log (
+                                action, entity_type, entity_id,
+                                details, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?)
+                        """, (
+                            "Created",
+                            "Prescription",
+                            prescription_id,
+                            "Prescription recorded",
+                            timestamp,
+                        ))
 
-                st.error("Medicine name is required.")
+                    clear_data_state()
 
-            else:
-
-                try:
-
-                    rx_id = insert_record(
-                        "prescriptions",
-                        {
-                            "patient_id": patient_id,
-                            "Doctor_name": doctor.strip(),
-                            "prescription_date": (
-                                prescription_date.isoformat()
-                            ),
-                            "medicine_name": medicine_name.strip(),
-                            "prescribed_dose": prescribed_dose.strip(),
-                            "frequency": frequency.strip(),
-                            "duration": duration.strip(),
-                            "instructions": instructions.strip(),
-                            "original_text": original_text.strip(),
-                        }
+                    st.success(
+                        f"Prescription saved. ID: {prescription_id}"
                     )
 
-                    insert_record(
-                        "history",
-                        {
-                            "patient_id": patient_id,
-                            "event_date": (
-                                prescription_date.isoformat()
-                            ),
-                            "category": "Prescription",
-                            "description": (
-                                "Prescription record added: "
-                                f"{medicine_name.strip()}"
-                            ),
-                        }
-                    )
+    with tab2:
 
-                    log_action(
-                        "Prescription added",
-                        f"Prescription ID: {rx_id}; "
-                        f"Patient ID: {patient_id}"
-                    )
+        prescriptions = prescription_options()
 
-                    st.success("Prescription record saved.")
-
-                except Exception as e:
-                    st.error("Could not save prescription.")
-                    st.exception(e)
-
-        st.divider()
-        st.subheader("Existing Prescriptions")
-
-        rx_df = query_df("""
-            SELECT
-                p.prescription_id,
-                pt.full_name,
-                p.prescription_date,
-                p.Doctor_name,
-                p.medicine_name,
-                p.prescribed_dose,
-                p.frequency,
-                p.duration,
-                p.instructions
-            FROM prescriptions p
-            LEFT JOIN patients pt
-                ON p.patient_id = pt.patient_id
-            ORDER BY p.prescription_date DESC
-        """)
-
-        if rx_df.empty:
-
-            show_empty_message("No prescription records found.")
+        if not prescriptions:
+            st.info("Add a prescription before adding medicines.")
 
         else:
+            with st.form("add_medication_form"):
 
+                rx_label = st.selectbox(
+                    "Prescription",
+                    list(prescriptions.keys()),
+                )
+
+                medicine_name = st.text_input("Medicine name *")
+                strength = st.text_input(
+                    "Strength as written",
+                    placeholder="Enter exactly as documented",
+                )
+
+                dose = st.text_input(
+                    "Dose as written",
+                    placeholder="Do not calculate or modify the dose",
+                )
+
+                route = st.text_input("Route as written")
+                frequency = st.text_input("Frequency as written")
+                duration = st.text_input("Duration as written")
+
+                start_date = st.date_input(
+                    "Start date",
+                    value=None,
+                    help="Leave blank if it is not documented.",
+                )
+
+                end_date = st.date_input(
+                    "End date",
+                    value=None,
+                    help="Leave blank if it is not documented.",
+                )
+
+                instructions = st.text_area("Additional instructions")
+
+                verification = st.selectbox(
+                    "Verification status",
+                    ["unverified", "verified"],
+                    help=(
+                        "Use verified only after the source information "
+                        "has been checked by an authorized person."
+                    ),
+                )
+
+                submitted = st.form_submit_button(
+                    "Add medicine",
+                    type="primary",
+                )
+
+                if submitted:
+
+                    if not medicine_name.strip():
+                        st.error("Medicine name is required.")
+
+                    elif (
+                        start_date is not None
+                        and end_date is not None
+                        and end_date < start_date
+                    ):
+                        st.error("End date cannot be earlier than start date.")
+
+                    else:
+                        medication_id = NEW_ID("MED")
+                        timestamp = NOW()
+                        prescription_id = prescriptions[rx_label]
+
+                        with get_connection() as conn:
+
+                            conn.execute("""
+                                INSERT INTO medications (
+                                    medication_id,
+                                    prescription_id,
+                                    medicine_name,
+                                    strength_text,
+                                    dose_text,
+                                    route,
+                                    frequency,
+                                    duration_text,
+                                    start_date,
+                                    end_date,
+                                    instructions,
+                                    verification_status,
+                                    created_at,
+                                    updated_at
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                medication_id,
+                                prescription_id,
+                                medicine_name.strip(),
+                                strength.strip() or None,
+                                dose.strip() or None,
+                                route.strip() or None,
+                                frequency.strip() or None,
+                                duration.strip() or None,
+                                start_date.isoformat() if start_date else None,
+                                end_date.isoformat() if end_date else None,
+                                instructions.strip() or None,
+                                verification,
+                                timestamp,
+                                timestamp,
+                            ))
+
+                            conn.execute("""
+                                INSERT INTO audit_log (
+                                    action, entity_type, entity_id,
+                                    details, created_at
+                                )
+                                VALUES (?, ?, ?, ?, ?)
+                            """, (
+                                "Created",
+                                "Medication",
+                                medication_id,
+                                f"Recorded medicine: {medicine_name.strip()}",
+                                timestamp,
+                            ))
+
+                        clear_data_state()
+
+                        st.success(
+                            f"Medicine added. Medication ID: {medication_id}"
+                        )
+
+    with tab3:
+
+        records = dataframe("""
+            SELECT
+                pr.prescription_id AS 'Prescription ID',
+                p.full_name AS 'Patient',
+                pr.prescription_date AS 'Date',
+                pr.prescriber AS 'Prescriber',
+                pr.source AS 'Source',
+                pr.status AS 'Status'
+            FROM prescriptions pr
+            JOIN patients p ON p.patient_id = pr.patient_id
+            ORDER BY pr.created_at DESC
+        """)
+
+        if records.empty:
+            st.info("No prescriptions recorded.")
+        else:
             st.dataframe(
-                rx_df,
+                records,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.divider()
+        st.subheader("Recorded medicines")
+
+        medicines = dataframe("""
+            SELECT
+                m.medication_id AS 'Medication ID',
+                p.full_name AS 'Patient',
+                m.medicine_name AS 'Medicine',
+                m.strength_text AS 'Strength',
+                m.dose_text AS 'Dose',
+                m.route AS 'Route',
+                m.frequency AS 'Frequency',
+                m.duration_text AS 'Duration',
+                m.verification_status AS 'Verification'
+            FROM medications m
+            JOIN prescriptions pr
+                ON pr.prescription_id = m.prescription_id
+            JOIN patients p
+                ON p.patient_id = pr.patient_id
+            ORDER BY m.created_at DESC
+        """)
+
+        if medicines.empty:
+            st.info("No medicines recorded.")
+        else:
+            st.dataframe(
+                medicines,
                 use_container_width=True,
                 hide_index=True,
             )
 
 
 # ============================================================
-# 12. MEDICATION TRACKING
+# MEDICATION TRACKING
 # ============================================================
 
-elif page == "Medication Tracking":
+def render_medication_tracking():
 
-    page_header(
-        "Medication Tracking",
-        "Record medication events against existing prescription instructions."
+    st.title("Medication Tracking")
+    st.caption(
+        "Record medication events against an existing medication entry."
     )
 
-    patients = get_patients()
+    options = medication_options()
 
-    if patients.empty:
+    if not options:
+        st.info("Add a prescription and medicine before tracking medication.")
+        return
 
-        show_empty_message("No patients available.")
+    tab1, tab2 = st.tabs([
+        "Record status",
+        "Tracking history",
+    ])
 
-    else:
+    with tab1:
 
-        patient_id = st.selectbox(
-            "Select Patient",
-            patients["patient_id"].tolist(),
-            format_func=patient_label,
-        )
+        with st.form("dose_event_form"):
 
-        prescriptions = get_prescriptions(patient_id)
-
-        if prescriptions.empty:
-
-            show_empty_message(
-                "This patient has no prescription records. "
-                "Add a prescription before recording medication events."
+            selected = st.selectbox(
+                "Medication",
+                list(options.keys()),
             )
 
+            status = st.selectbox(
+                "Recorded status",
+                [
+                    "taken",
+                    "skipped",
+                    "missed",
+                    "not recorded",
+                ],
+            )
+
+            scheduled_date = st.date_input(
+                "Scheduled date (if known)",
+                value=None,
+            )
+
+            scheduled_time = st.time_input(
+                "Scheduled time (if known)",
+                value=None,
+            )
+
+            notes = st.text_area("Notes")
+
+            submitted = st.form_submit_button(
+                "Save medication event",
+                type="primary",
+            )
+
+            if submitted:
+
+                medication_id = options[selected]
+                event_id = NEW_ID("DOSE")
+
+                scheduled_at = None
+
+                if scheduled_date is not None and scheduled_time is not None:
+                    scheduled_at = datetime.combine(
+                        scheduled_date,
+                        scheduled_time,
+                    ).isoformat(timespec="minutes")
+
+                with get_connection() as conn:
+
+                    conn.execute("""
+                        INSERT INTO dose_events (
+                            dose_event_id,
+                            medication_id,
+                            scheduled_at,
+                            recorded_at,
+                            status,
+                            notes
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        event_id,
+                        medication_id,
+                        scheduled_at,
+                        NOW(),
+                        status,
+                        notes.strip() or None,
+                    ))
+
+                    conn.execute("""
+                        INSERT INTO audit_log (
+                            action, entity_type, entity_id,
+                            details, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (
+                        "Recorded",
+                        "Dose event",
+                        event_id,
+                        f"Medication status recorded as {status}",
+                        NOW(),
+                    ))
+
+                clear_data_state()
+                st.success("Medication event recorded.")
+
+    with tab2:
+
+        events = dataframe("""
+            SELECT
+                p.full_name AS 'Patient',
+                m.medicine_name AS 'Medicine',
+                d.scheduled_at AS 'Scheduled At',
+                d.recorded_at AS 'Recorded At',
+                d.status AS 'Status',
+                d.notes AS 'Notes'
+            FROM dose_events d
+            JOIN medications m
+                ON m.medication_id = d.medication_id
+            JOIN prescriptions pr
+                ON pr.prescription_id = m.prescription_id
+            JOIN patients p
+                ON p.patient_id = pr.patient_id
+            ORDER BY d.recorded_at DESC
+        """)
+
+        if events.empty:
+            st.info("No medication events have been recorded.")
+        else:
+            st.dataframe(
+                events,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+# ============================================================
+# MEDICAL HISTORY
+# ============================================================
+
+def render_medical_history():
+
+    st.title("Medical History")
+    st.caption("Maintain a chronological record of documented events.")
+
+    tab1, tab2 = st.tabs([
+        "Add history event",
+        "History timeline",
+    ])
+
+    with tab1:
+
+        patients = patient_options()
+
+        if not patients:
+            st.info("Register a patient first.")
+
+        else:
+            with st.form("history_form"):
+
+                selected = st.selectbox(
+                    "Patient",
+                    list(patients.keys()),
+                )
+
+                event_date = st.date_input(
+                    "Event date",
+                    value=date.today(),
+                )
+
+                event_type = st.selectbox(
+                    "Event type",
+                    [
+                        "Visit",
+                        "Documented diagnosis",
+                        "Allergy update",
+                        "Procedure",
+                        "Prescription change",
+                        "Hospitalization",
+                        "Other",
+                    ],
+                )
+
+                description = st.text_area("Description *")
+                source = st.text_input(
+                    "Source",
+                    placeholder="e.g. Hospital record, clinician note",
+                )
+
+                submitted = st.form_submit_button(
+                    "Save history event",
+                    type="primary",
+                )
+
+                if submitted:
+
+                    if not description.strip():
+                        st.error("Description is required.")
+
+                    else:
+                        event_id = NEW_ID("HIS")
+                        patient_id = patients[selected]
+
+                        with get_connection() as conn:
+
+                            conn.execute("""
+                                INSERT INTO history_events (
+                                    event_id,
+                                    patient_id,
+                                    event_date,
+                                    event_type,
+                                    description,
+                                    source,
+                                    created_at
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                event_id,
+                                patient_id,
+                                event_date.isoformat(),
+                                event_type,
+                                description.strip(),
+                                source.strip() or None,
+                                NOW(),
+                            ))
+
+                            conn.execute("""
+                                INSERT INTO audit_log (
+                                    action, entity_type, entity_id,
+                                    details, created_at
+                                )
+                                VALUES (?, ?, ?, ?, ?)
+                            """, (
+                                "Created",
+                                "History event",
+                                event_id,
+                                f"Added {event_type} event",
+                                NOW(),
+                            ))
+
+                        clear_data_state()
+                        st.success("History event saved.")
+
+    with tab2:
+
+        patients = patient_options()
+
+        if not patients:
+            st.info("No patients are registered.")
         else:
 
-            st.subheader("Record Medication Event")
+            selected = st.selectbox(
+                "Filter by patient",
+                ["All patients"] + list(patients.keys()),
+                key="history_patient_filter",
+            )
 
-            prescription_ids = prescriptions[
-                "prescription_id"
-            ].tolist()
+            if selected == "All patients":
 
-            def prescription_label(rx_id):
-
-                row = prescriptions[
-                    prescriptions["prescription_id"] == rx_id
-                ].iloc[0]
-
-                return (
-                    f"{row['medicine_name']} — "
-                    f"{row['prescribed_dose'] or 'Dose not recorded'}"
-                )
-
-            with st.form("medication_tracking_form"):
-
-                prescription_id = st.selectbox(
-                    "Prescription",
-                    prescription_ids,
-                    format_func=prescription_label,
-                )
-
-                col1, col2 = st.columns(2)
-
-                with col1:
-
-                    event_date = st.date_input(
-                        "Event Date",
-                        value=date.today(),
-                    )
-
-                    event_time = st.time_input("Event Time")
-
-                with col2:
-
-                    status = st.selectbox(
-                        "Medication Status",
-                        [
-                            "Taken",
-                            "Skipped",
-                            "Missed",
-                            "Not recorded",
-                        ],
-                    )
-
-                notes = st.text_area(
-                    "Notes",
-                    placeholder="Optional notes about this event."
-                )
-
-                save_event = st.form_submit_button(
-                    "Save Tracking Record",
-                    type="primary",
-                    use_container_width=True,
-                )
-
-            if save_event:
-
-                matching_rx = prescriptions[
-                    prescriptions["prescription_id"] == prescription_id
-                ]
-
-                if matching_rx.empty:
-
-                    st.error("Invalid prescription selection.")
-
-                else:
-
-                    try:
-
-                        insert_record(
-                            "dose_events",
-                            {
-                                "prescription_id": prescription_id,
-                                "patient_id": patient_id,
-                                "event_date": event_date.isoformat(),
-                                "event_time": event_time.strftime("%H:%M"),
-                                "status": status,
-                                "notes": notes.strip(),
-                            }
-                        )
-
-                        log_action(
-                            "Medication event recorded",
-                            f"Patient ID: {patient_id}; "
-                            f"Prescription ID: {prescription_id}"
-                        )
-
-                        st.success("Medication event saved.")
-
-                    except Exception as e:
-                        st.error("Could not save tracking record.")
-                        st.exception(e)
-
-            st.divider()
-            st.subheader("Tracking History")
-
-            events = get_dose_events(patient_id)
-
-            if events.empty:
-
-                show_empty_message("No tracking events recorded.")
+                history = dataframe("""
+                    SELECT
+                        h.event_date AS 'Date',
+                        p.full_name AS 'Patient',
+                        h.event_type AS 'Event',
+                        h.description AS 'Description',
+                        h.source AS 'Source'
+                    FROM history_events h
+                    JOIN patients p
+                        ON p.patient_id = h.patient_id
+                    ORDER BY h.event_date DESC, h.created_at DESC
+                """)
 
             else:
 
+                patient_id = patients[selected]
+
+                history = dataframe("""
+                    SELECT
+                        event_date AS 'Date',
+                        event_type AS 'Event',
+                        description AS 'Description',
+                        source AS 'Source'
+                    FROM history_events
+                    WHERE patient_id = ?
+                    ORDER BY event_date DESC, created_at DESC
+                """, (patient_id,))
+
+            if history.empty:
+                st.info("No history events found.")
+            else:
                 st.dataframe(
-                    events[
-                        [
-                            "event_date",
-                            "event_time",
-                            "medicine_name",
-                            "prescribed_dose",
-                            "status",
-                            "notes",
-                        ]
-                    ],
+                    history,
                     use_container_width=True,
                     hide_index=True,
                 )
 
 
 # ============================================================
-# 13. MEDICAL HISTORY
+# SAFETY AND DATA-QUALITY REVIEW
 # ============================================================
 
-elif page == "Medical History":
+def generate_safety_flags():
 
-    page_header(
-        "Medical History",
-        "Maintain a dated record of documented patient events."
-    )
+    """
+    Generates limited, explainable data-quality flags.
 
-    patients = get_patients()
+    These checks do not diagnose, prescribe, or determine
+    whether a medication is clinically safe.
+    """
 
-    if patients.empty:
+    with get_connection() as conn:
 
-        show_empty_message("Register a patient first.")
+        # Replace only flags generated by this review engine.
+        conn.execute("""
+            DELETE FROM safety_flags
+            WHERE rule_id LIKE 'DATA_%'
+        """)
 
-    else:
+        patients = conn.execute("""
+            SELECT *
+            FROM patients
+        """).fetchall()
 
-        patient_id = st.selectbox(
-            "Select Patient",
-            patients["patient_id"].tolist(),
-            format_func=patient_label,
-        )
+        for p in patients:
 
-        st.subheader("Add History Entry")
-
-        with st.form("history_form"):
-
-            event_date = st.date_input(
-                "Event Date",
-                value=date.today(),
-            )
-
-            category = st.selectbox(
-                "Category",
-                [
-                    "Consultation",
-                    "Diagnosis recorded",
-                    "Hospitalization",
-                    "Procedure",
-                    "Lab Report",
-                    "Vaccination",
-                    "Prescription",
-                    "Registration",
-                    "Other",
-                ],
-            )
-
-            description = st.text_area(
-                "Description *",
-                placeholder="Enter documented information."
-            )
-
-            save_history = st.form_submit_button(
-                "Add History Entry",
-                type="primary",
-                use_container_width=True,
-            )
-
-        if save_history:
-
-            if not description.strip():
-
-                st.error("Description is required.")
-
-            else:
-
-                try:
-
-                    insert_record(
-                        "history",
-                        {
-                            "patient_id": patient_id,
-                            "event_date": event_date.isoformat(),
-                            "category": category,
-                            "description": description.strip(),
-                        }
+            if not p["date_of_birth"]:
+                conn.execute("""
+                    INSERT INTO safety_flags (
+                        flag_id, patient_id, rule_id,
+                        severity, explanation, status, created_at
                     )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    NEW_ID("FLAG"),
+                    p["patient_id"],
+                    "DATA_MISSING_DOB",
+                    "Information",
+                    "Date of birth has not been recorded.",
+                    "review required",
+                    NOW(),
+                ))
 
-                    log_action(
-                        "Medical history entry added",
-                        f"Patient ID: {patient_id}"
+            if not p["allergies"]:
+                conn.execute("""
+                    INSERT INTO safety_flags (
+                        flag_id, patient_id, rule_id,
+                        severity, explanation, status, created_at
                     )
-
-                    st.success("History entry added.")
-
-                except Exception as e:
-                    st.error("Could not add history entry.")
-                    st.exception(e)
-
-        st.divider()
-        st.subheader("Patient Timeline")
-
-        history_df = get_history(patient_id)
-
-        if history_df.empty:
-
-            show_empty_message("No history entries available.")
-
-        else:
-
-            render_timeline(history_df)
-
-
-# ============================================================
-# 14. SAFETY REVIEW
-# ============================================================
-
-elif page == "Safety Review":
-
-    page_header(
-        "Safety & Data Quality Review",
-        "Identify incomplete records that may need manual review."
-    )
-
-    st.warning(
-        "This section checks data completeness only. "
-        "It does not assess drug interactions, allergy compatibility, "
-        "contraindications, dosage appropriateness, or clinical safety. "
-        "A record with no flags is not necessarily safe."
-    )
-
-    patients = get_patients()
-    prescriptions = query_df("SELECT * FROM prescriptions")
-
-    issues = []
-
-    for _, patient in patients.iterrows():
-
-        pid = patient["patient_id"]
-        name = patient["full_name"]
-
-        if not str(patient["allergies"] or "").strip():
-
-            issues.append({
-                "Patient": name,
-                "Patient ID": pid,
-                "Record": "Allergy information",
-                "Issue": "No allergy information recorded",
-                "Review": (
-                    "Confirm whether information is unknown "
-                    "or not documented."
-                ),
-            })
-
-        if not str(patient["medical_conditions"] or "").strip():
-
-            issues.append({
-                "Patient": name,
-                "Patient ID": pid,
-                "Record": "Medical conditions",
-                "Issue": "No medical conditions recorded",
-                "Review": "Check whether medical history has been reviewed.",
-            })
-
-    for _, rx in prescriptions.iterrows():
-
-        patient = get_patient(rx["patient_id"])
-        name = patient["full_name"] if patient is not None else "Unknown"
-
-        if not str(rx["prescribed_dose"] or "").strip():
-
-            issues.append({
-                "Patient": name,
-                "Patient ID": rx["patient_id"],
-                "Record": f"Prescription #{rx['prescription_id']}",
-                "Issue": "Dose information is missing",
-                "Review": (
-                    "Refer to the original Doctor-issued prescription."
-                ),
-            })
-
-        if not str(rx["frequency"] or "").strip():
-
-            issues.append({
-                "Patient": name,
-                "Patient ID": rx["patient_id"],
-                "Record": f"Prescription #{rx['prescription_id']}",
-                "Issue": "Frequency information is missing",
-                "Review": (
-                    "Refer to the original Doctor-issued prescription."
-                ),
-            })
-
-        if not str(rx["Doctor_name"] or "").strip():
-
-            issues.append({
-                "Patient": name,
-                "Patient ID": rx["patient_id"],
-                "Record": f"Prescription #{rx['prescription_id']}",
-                "Issue": "Doctor name is missing",
-                "Review": "Check the source prescription.",
-            })
-
-    if issues:
-
-        st.metric("Items Requiring Review", len(issues))
-
-        st.dataframe(
-            pd.DataFrame(issues),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    else:
-
-        st.success(
-            "No missing-field issues were identified by these limited checks."
-        )
-
-    st.caption(
-        "These checks are not a clinical safety assessment. "
-        "Always verify medication and allergy information against "
-        "authoritative clinical records."
-    )
-
-
-# ============================================================
-# 15. DATA MANAGEMENT
-# ============================================================
-
-elif page == "Data Management":
-
-    page_header(
-        "Data Management",
-        "Database information, complete backups, exports, and restoration."
-    )
-
-    st.warning(
-        "Use synthetic data only. This prototype has no authentication "
-        "or production-grade access controls."
-    )
-
-    # DATABASE INFORMATION
-
-    st.subheader("Database Information")
-
-    if DB_PATH.exists():
-
-        db_size = DB_PATH.stat().st_size
-        size_kb = db_size / 1024
-
-        col1, col2 = st.columns(2)
-
-        col1.metric("Database File", DB_PATH.name)
-        col2.metric("Database Size", f"{size_kb:.2f} KB")
-
-        st.code(str(DB_PATH), language="text")
-
-    else:
-
-        st.error("Database file was not found.")
-
-    st.caption(
-        "The database is created when the application runs. "
-        "It is not automatically stored in your GitHub repository. "
-        "On hosting platforms with ephemeral storage, download backups "
-        "regularly."
-    )
-
-    st.divider()
-
-    # FULL DATABASE BACKUP
-
-    st.subheader("Full Database Backup")
-
-    st.write(
-        "Download a complete SQLite backup containing all database tables."
-    )
-
-    if st.button("Prepare Database Backup", type="primary"):
-
-        try:
-
-            backup_buffer = io.BytesIO()
-
-            with tempfile.NamedTemporaryFile(
-                suffix=".db",
-                delete=False
-            ) as temp_file:
-
-                backup_path = Path(temp_file.name)
-
-            try:
-
-                with get_connection() as source_conn:
-
-                    backup_conn = sqlite3.connect(backup_path)
-
-                    try:
-                        source_conn.backup(backup_conn)
-                    finally:
-                        backup_conn.close()
-
-                backup_bytes = backup_path.read_bytes()
-
-                st.download_button(
-                    "Download Complete Database Backup",
-                    data=backup_bytes,
-                    file_name=(
-                        f"medifact_backup_"
-                        f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    NEW_ID("FLAG"),
+                    p["patient_id"],
+                    "DATA_ALLERGY_NOT_RECORDED",
+                    "Review",
+                    (
+                        "Allergy information is blank or unknown. "
+                        "This does not mean the patient has no allergies."
                     ),
-                    mime="application/octet-stream",
-                    use_container_width=True,
-                )
+                    "review required",
+                    NOW(),
+                ))
 
-                st.success("Backup prepared successfully.")
+            prescriptions = conn.execute("""
+                SELECT *
+                FROM prescriptions
+                WHERE patient_id = ?
+            """, (p["patient_id"],)).fetchall()
 
-            finally:
+            for rx in prescriptions:
 
-                if backup_path.exists():
-                    backup_path.unlink()
+                if not rx["prescriber"]:
+                    conn.execute("""
+                        INSERT INTO safety_flags (
+                            flag_id, patient_id, prescription_id,
+                            rule_id, severity, explanation,
+                            status, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        NEW_ID("FLAG"),
+                        p["patient_id"],
+                        rx["prescription_id"],
+                        "DATA_MISSING_PRESCRIBER",
+                        "Review",
+                        "Prescriber information is not recorded.",
+                        "review required",
+                        NOW(),
+                    ))
 
-        except Exception as e:
+                if not rx["original_text"]:
+                    conn.execute("""
+                        INSERT INTO safety_flags (
+                            flag_id, patient_id, prescription_id,
+                            rule_id, severity, explanation,
+                            status, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        NEW_ID("FLAG"),
+                        p["patient_id"],
+                        rx["prescription_id"],
+                        "DATA_MISSING_ORIGINAL_TEXT",
+                        "Review",
+                        "Original prescription wording is not recorded.",
+                        "review required",
+                        NOW(),
+                    ))
 
-            st.error("Could not create the database backup.")
-            st.exception(e)
+                meds = conn.execute("""
+                    SELECT *
+                    FROM medications
+                    WHERE prescription_id = ?
+                """, (rx["prescription_id"],)).fetchall()
 
-    st.divider()
+                for med in meds:
 
-    # EXPORT ALL TABLES AS CSV ZIP
+                    if med["verification_status"] != "verified":
+                        conn.execute("""
+                            INSERT INTO safety_flags (
+                                flag_id, patient_id, prescription_id,
+                                medication_id, rule_id, severity,
+                                explanation, status, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            NEW_ID("FLAG"),
+                            p["patient_id"],
+                            rx["prescription_id"],
+                            med["medication_id"],
+                            "DATA_MEDICATION_UNVERIFIED",
+                            "Review",
+                            (
+                                f"{med['medicine_name']} is marked "
+                                "as unverified."
+                            ),
+                            "review required",
+                            NOW(),
+                        ))
 
-    st.subheader("Export All Database Records")
+                    if (
+                        med["start_date"]
+                        and med["end_date"]
+                        and med["end_date"] < med["start_date"]
+                    ):
+                        conn.execute("""
+                            INSERT INTO safety_flags (
+                                flag_id, patient_id, prescription_id,
+                                medication_id, rule_id, severity,
+                                explanation, status, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            NEW_ID("FLAG"),
+                            p["patient_id"],
+                            rx["prescription_id"],
+                            med["medication_id"],
+                            "DATA_INCONSISTENT_DATES",
+                            "Review",
+                            (
+                                f"{med['medicine_name']} has an end date "
+                                "earlier than its start date."
+                            ),
+                            "review required",
+                            NOW(),
+                        ))
 
-    st.write(
-        "Export patient records, prescriptions, medication events, "
-        "medical history, and audit logs as separate CSV files."
+
+def render_safety_review():
+
+    st.title("Safety & Data-Quality Review")
+
+    st.warning(
+        """
+        This page performs limited administrative data-quality checks.
+        It is not a drug-interaction checker, diagnostic tool or clinical
+        safety assessment. A missing flag does not mean a medicine or
+        treatment is safe.
+        """
     )
 
-    if st.button("Prepare Complete CSV Export"):
+    if st.button(
+        "Run data-quality review",
+        type="primary",
+    ):
+        generate_safety_flags()
+        st.success("Review completed.")
+        st.rerun()
+
+    flags = dataframe("""
+        SELECT
+            f.flag_id AS 'Flag ID',
+            p.full_name AS 'Patient',
+            f.severity AS 'Severity',
+            f.rule_id AS 'Rule',
+            f.explanation AS 'Explanation',
+            f.status AS 'Status',
+            f.created_at AS 'Created'
+        FROM safety_flags f
+        JOIN patients p
+            ON p.patient_id = f.patient_id
+        ORDER BY
+            CASE f.status
+                WHEN 'review required' THEN 0
+                ELSE 1
+            END,
+            f.created_at DESC
+    """)
+
+    if flags.empty:
+        st.info("No review flags currently exist. Run a review to generate them.")
+        return
+
+    st.subheader("Review flags")
+
+    st.dataframe(
+        flags,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+    st.subheader("Mark a flag as reviewed")
+
+    flag_options = fetch_all("""
+        SELECT
+            flag_id,
+            explanation,
+            status
+        FROM safety_flags
+        WHERE status = 'review required'
+        ORDER BY created_at DESC
+    """)
+
+    if not flag_options:
+        st.success("There are no outstanding review flags.")
+    else:
+
+        labels = {
+            f"{f['flag_id']} — {f['explanation']}": f["flag_id"]
+            for f in flag_options
+        }
+
+        with st.form("review_flag_form"):
+
+            selected = st.selectbox(
+                "Select flag",
+                list(labels.keys()),
+            )
+
+            reviewer = st.text_input("Reviewer identifier (optional)")
+
+            submitted = st.form_submit_button(
+                "Mark as reviewed",
+                type="primary",
+            )
+
+            if submitted:
+
+                flag_id = labels[selected]
+
+                with get_connection() as conn:
+
+                    conn.execute("""
+                        UPDATE safety_flags
+                        SET
+                            status = 'reviewed',
+                            reviewed_by = ?,
+                            reviewed_at = ?
+                        WHERE flag_id = ?
+                    """, (
+                        reviewer.strip() or None,
+                        NOW(),
+                        flag_id,
+                    ))
+
+                    conn.execute("""
+                        INSERT INTO audit_log (
+                            action, entity_type, entity_id,
+                            details, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (
+                        "Reviewed",
+                        "Safety flag",
+                        flag_id,
+                        "Flag marked as reviewed",
+                        NOW(),
+                    ))
+
+                st.success("Flag marked as reviewed.")
+                st.rerun()
+
+
+# ============================================================
+# DATA MANAGEMENT
+# ============================================================
+
+def create_database_backup():
+
+    """
+    Uses SQLite's backup API to create a consistent database copy.
+    """
+
+    temp_file = tempfile.NamedTemporaryFile(
+        suffix=".db",
+        delete=False,
+    )
+
+    temp_path = Path(temp_file.name)
+    temp_file.close()
+
+    try:
+        with get_connection() as source:
+            destination = sqlite3.connect(str(temp_path))
+            try:
+                source.backup(destination)
+                destination.commit()
+            finally:
+                destination.close()
+
+        return temp_path.read_bytes()
+
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def create_csv_export():
+
+    tables = [
+        "patients",
+        "prescriptions",
+        "medications",
+        "dose_events",
+        "history_events",
+        "safety_flags",
+        "audit_log",
+    ]
+
+    output = io.BytesIO()
+
+    with zipfile.ZipFile(
+        output,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+    ) as archive:
+
+        for table in tables:
+
+            df = dataframe(f"SELECT * FROM {table}")
+
+            csv_content = df.to_csv(index=False).encode("utf-8-sig")
+
+            archive.writestr(
+                f"{table}.csv",
+                csv_content,
+            )
+
+    output.seek(0)
+    return output.getvalue()
+
+
+def validate_uploaded_database(file_bytes):
+
+    temp = tempfile.NamedTemporaryFile(
+        suffix=".db",
+        delete=False,
+    )
+
+    temp_path = Path(temp.name)
+    temp.close()
+
+    try:
+        temp_path.write_bytes(file_bytes)
+
+        conn = sqlite3.connect(str(temp_path))
 
         try:
+            integrity = conn.execute(
+                "PRAGMA integrity_check"
+            ).fetchone()[0]
 
-            tables = [
+            if integrity != "ok":
+                return False, "Database integrity check failed."
+
+            required_tables = {
                 "patients",
                 "prescriptions",
+                "medications",
                 "dose_events",
-                "history",
+                "history_events",
+                "safety_flags",
                 "audit_log",
                 "app_metadata",
-            ]
+            }
 
-            zip_buffer = io.BytesIO()
+            existing = {
+                row[0]
+                for row in conn.execute("""
+                    SELECT name
+                    FROM sqlite_master
+                    WHERE type = 'table'
+                """).fetchall()
+            }
 
-            with zipfile.ZipFile(
-                zip_buffer,
-                mode="w",
-                compression=zipfile.ZIP_DEFLATED,
-            ) as archive:
+            missing = required_tables - existing
 
-                for table in tables:
+            if missing:
+                return (
+                    False,
+                    "The uploaded database is missing required tables: "
+                    + ", ".join(sorted(missing)),
+                )
 
-                    df = query_df(f'SELECT * FROM "{table}"')
+            foreign_key_errors = conn.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
 
-                    archive.writestr(
-                        f"{table}.csv",
-                        df.to_csv(index=False),
-                    )
+            if foreign_key_errors:
+                return False, "Foreign-key validation failed."
 
-            st.download_button(
-                "Download Complete CSV Export",
-                data=zip_buffer.getvalue(),
-                file_name=(
-                    f"medifact_export_"
-                    f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-                ),
-                mime="application/zip",
-                use_container_width=True,
-            )
+            return True, "Database validation passed."
 
-            st.success("Complete CSV export prepared.")
+        finally:
+            conn.close()
 
-        except Exception as e:
+    except sqlite3.Error as exc:
+        return False, f"Invalid SQLite database: {exc}"
 
-            st.error("Could not prepare the CSV export.")
-            st.exception(e)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def restore_database(file_bytes):
+
+    """
+    Restore a validated database using SQLite backup API.
+    First create a backup of the current database.
+    """
+
+    valid, message = validate_uploaded_database(file_bytes)
+
+    if not valid:
+        raise ValueError(message)
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".db",
+        delete=False,
+    ) as temp:
+
+        temp_path = Path(temp.name)
+        temp.write(file_bytes)
+
+    safety_copy = DB_PATH.with_name(
+        DB_PATH.stem + "_before_restore" + DB_PATH.suffix
+    )
+
+    try:
+        # Preserve the current database before replacement.
+        if DB_PATH.exists():
+            shutil.copy2(DB_PATH, safety_copy)
+
+        source = sqlite3.connect(str(temp_path))
+        destination = sqlite3.connect(str(DB_PATH))
+
+        try:
+            source.backup(destination)
+            destination.commit()
+        finally:
+            source.close()
+            destination.close()
+
+    except Exception:
+        if safety_copy.exists():
+            shutil.copy2(safety_copy, DB_PATH)
+        raise
+
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def render_data_management():
+
+    st.title("Data Management")
+    st.caption("Database information, backups, exports and restoration.")
+
+    st.subheader("Database status")
+
+    if DB_PATH.exists():
+        st.success("medifact.db exists.")
+        st.write(f"**Database path:** `{DB_PATH}`")
+        st.write(
+            f"**Database size:** {DB_PATH.stat().st_size / 1024:.2f} KB"
+        )
+    else:
+        st.error("Database file was not found.")
+
+    st.info(
+        "The database file is created automatically by MediFact when "
+        "the application starts. You do not need to create it manually."
+    )
 
     st.divider()
 
-    # RESTORE DATABASE
+    st.subheader("Database backup")
 
-    st.subheader("Restore Database from Backup")
-
-    st.warning(
-        "Restoring a backup replaces the current database and its records. "
-        "Download a backup of the current database before proceeding."
+    st.write(
+        "Download a consistent SQLite backup of the current database."
     )
 
-    uploaded_backup = st.file_uploader(
+    if st.button("Prepare database backup"):
+
+        backup_bytes = create_database_backup()
+
+        st.download_button(
+            "Download medifact_backup.db",
+            data=backup_bytes,
+            file_name=(
+                f"medifact_backup_{date.today().isoformat()}.db"
+            ),
+            mime="application/x-sqlite3",
+        )
+
+    st.divider()
+
+    st.subheader("Export records")
+
+    st.write(
+        "Export the current tables as CSV files inside one ZIP archive."
+    )
+
+    csv_zip = create_csv_export()
+
+    st.download_button(
+        "Download CSV export",
+        data=csv_zip,
+        file_name=f"medifact_export_{date.today().isoformat()}.zip",
+        mime="application/zip",
+    )
+
+    st.divider()
+
+    st.subheader("Restore database")
+
+    st.warning(
+        "Restoring a database replaces the current database contents. "
+        "Only restore a trusted MediFact backup. A copy of the current "
+        "database is saved before restoration."
+    )
+
+    uploaded = st.file_uploader(
         "Upload a MediFact SQLite backup",
         type=["db", "sqlite", "sqlite3"],
     )
 
-    if uploaded_backup is not None:
+    if uploaded:
 
-        st.write(f"Selected file: {uploaded_backup.name}")
+        file_bytes = uploaded.getvalue()
 
-        confirm_restore = st.checkbox(
-            "I understand that restoring this backup will replace "
-            "the current database."
-        )
+        valid, message = validate_uploaded_database(file_bytes)
 
-        if st.button(
-            "Restore Uploaded Database",
-            disabled=not confirm_restore,
-            type="primary",
-        ):
+        if valid:
+            st.success(message)
 
-            temp_restore = None
-            temp_current = None
+            confirm = st.checkbox(
+                "I understand that restoring will replace the current database."
+            )
 
-            try:
-
-                # Save uploaded database.
-                with tempfile.NamedTemporaryFile(
-                    suffix=".db",
-                    delete=False
-                ) as temp_file:
-
-                    temp_file.write(uploaded_backup.getvalue())
-                    temp_restore = Path(temp_file.name)
-
-                # Validate SQLite integrity and required tables.
-                validation_conn = sqlite3.connect(temp_restore)
+            if st.button(
+                "Restore uploaded database",
+                disabled=not confirm,
+                type="primary",
+            ):
 
                 try:
-
-                    integrity = validation_conn.execute(
-                        "PRAGMA integrity_check"
-                    ).fetchone()[0]
-
-                    if integrity != "ok":
-                        raise ValueError(
-                            "The uploaded database failed its integrity check."
-                        )
-
-                    existing_tables = {
-                        row[0]
-                        for row in validation_conn.execute("""
-                            SELECT name
-                            FROM sqlite_master
-                            WHERE type = 'table'
-                        """).fetchall()
-                    }
-
-                    required_tables = {
-                        "patients",
-                        "prescriptions",
-                        "dose_events",
-                        "history",
-                    }
-
-                    missing_tables = required_tables - existing_tables
-
-                    if missing_tables:
-                        raise ValueError(
-                            "The uploaded database is missing required tables: "
-                            + ", ".join(sorted(missing_tables))
-                        )
-
-                finally:
-                    validation_conn.close()
-
-                # Back up current database before replacing it.
-                if DB_PATH.exists():
-
-                    with tempfile.NamedTemporaryFile(
-                        suffix=".db",
-                        delete=False
-                    ) as temp_file:
-
-                        temp_current = Path(temp_file.name)
-
-                    with get_connection() as current_conn:
-
-                        backup_conn = sqlite3.connect(temp_current)
-
-                        try:
-                            current_conn.backup(backup_conn)
-                        finally:
-                            backup_conn.close()
-
-                # Replace current database.
-                os.replace(temp_restore, DB_PATH)
-                temp_restore = None
-
-                try:
-
-                    initialize_database()
-
-                    log_action(
-                        "Database restored",
-                        f"Restored from: {uploaded_backup.name}"
+                    restore_database(file_bytes)
+                    st.success(
+                        "Database restored. Reloading MediFact..."
                     )
+                    st.rerun()
 
-                except Exception:
+                except Exception as exc:
+                    st.error(f"Restore failed: {exc}")
 
-                    # Roll back to the previous database if migration fails.
-                    if temp_current and temp_current.exists():
-                        os.replace(temp_current, DB_PATH)
-                        temp_current = None
-
-                    raise
-
-                st.success("Database restored successfully.")
-                st.rerun()
-
-            except Exception as e:
-
-                st.error("Database restoration failed.")
-                st.exception(e)
-
-            finally:
-
-                for temporary_path in [
-                    temp_restore,
-                    temp_current,
-                ]:
-
-                    if temporary_path and temporary_path.exists():
-                        temporary_path.unlink()
+        else:
+            st.error(message)
 
     st.divider()
 
-    # DATABASE TABLE OVERVIEW
-
-    st.subheader("Database Table Overview")
+    st.subheader("Database table overview")
 
     table_names = [
         "patients",
         "prescriptions",
+        "medications",
         "dose_events",
-        "history",
+        "history_events",
+        "safety_flags",
         "audit_log",
         "app_metadata",
     ]
 
-    table_info = []
+    overview = []
 
     for table in table_names:
 
-        count = query_df(
-            f'SELECT COUNT(*) AS total FROM "{table}"'
-        ).iloc[0]["total"]
+        result = fetch_one(
+            f"SELECT COUNT(*) AS total FROM {table}"
+        )
 
-        table_info.append({
+        overview.append({
             "Table": table,
-            "Records": int(count),
+            "Records": result["total"],
         })
 
     st.dataframe(
-        pd.DataFrame(table_info),
+        pd.DataFrame(overview),
         use_container_width=True,
         hide_index=True,
     )
 
     st.divider()
 
-    st.subheader("Recent Audit Log")
+    st.subheader("Audit log")
 
-    audit = query_df("""
-        SELECT *
+    audit = dataframe("""
+        SELECT
+            log_id AS 'Log ID',
+            action AS 'Action',
+            entity_type AS 'Entity',
+            entity_id AS 'Record ID',
+            details AS 'Details',
+            created_at AS 'Time'
         FROM audit_log
         ORDER BY log_id DESC
-        LIMIT 50
+        LIMIT 200
     """)
 
     if audit.empty:
-
-        show_empty_message("No audit records available.")
-
+        st.info("No audit records.")
     else:
-
         st.dataframe(
             audit,
             use_container_width=True,
@@ -2207,13 +2373,51 @@ elif page == "Data Management":
 
 
 # ============================================================
-# 16. APPLICATION FOOTER
+# PAGE ROUTER
 # ============================================================
 
-st.divider()
+if page == "Dashboard":
+    render_dashboard()
 
-st.caption(
-    "MediFact is an information-management prototype, not a medical "
-    "diagnostic or prescribing system. It does not verify medication "
-    "safety or replace professional clinical judgment."
+elif page == "Patient Directory":
+    render_patient_directory()
+
+elif page == "Register Patient":
+    render_register_patient()
+
+elif page == "Prescriptions":
+    render_prescriptions()
+
+elif page == "Medication Tracking":
+    render_medication_tracking()
+
+elif page == "Medical History":
+    render_medical_history()
+
+elif page == "Safety Review":
+    render_safety_review()
+
+elif page == "Data Management":
+    render_data_management()
+
+
+# ============================================================
+# FOOTER
+# ============================================================
+
+st.markdown(
+    """
+    <div class="app-footer">
+        <strong>MediFact</strong> · Healthcare Information Management Prototype
+        <br><br>
+        MediFact is an information-management prototype, not a diagnostic
+        or prescribing system. It does not determine whether a medication
+        is appropriate or safe, and it must not replace professional
+        clinical judgment.
+        <br><br>
+        Use fictional demonstration data only. Do not enter real,
+        identifiable patient information into this prototype.
+    </div>
+    """,
+    unsafe_allow_html=True,
 )

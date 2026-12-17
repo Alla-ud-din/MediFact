@@ -79,7 +79,7 @@ def initialize_database():
             CREATE TABLE IF NOT EXISTS prescriptions (
                 prescription_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 patient_id INTEGER NOT NULL,
-                clinician_name TEXT,
+                Doctor_name TEXT,
                 prescription_date TEXT,
                 medicine_name TEXT NOT NULL,
                 prescribed_dose TEXT,
@@ -603,7 +603,7 @@ elif page == "Register Patient":
 
         allergies = st.text_area(
             "Known Allergies",
-            placeholder="Enter clinician-reported allergies. "
+            placeholder="Enter Doctor-reported allergies. "
                         "Use 'Not known' if appropriate."
         )
 
@@ -836,7 +836,7 @@ elif page == "Patient Directory":
                             [
                                 "prescription_id",
                                 "prescription_date",
-                                "clinician_name",
+                                "Doctor_name",
                                 "medicine_name",
                                 "prescribed_dose",
                                 "frequency",
@@ -1059,7 +1059,7 @@ elif page == "Prescriptions":
 
     page_header(
         "Prescriptions",
-        "Record clinician-issued prescription information."
+        "Record Doctor-issued prescription information."
     )
 
     patients = get_patients()
@@ -1083,7 +1083,7 @@ elif page == "Prescriptions":
 
             with col1:
 
-                clinician = st.text_input("Clinician Name")
+                Doctor = st.text_input("Doctor Name")
                 prescription_date = st.date_input(
                     "Prescription Date",
                     value=date.today(),
@@ -1093,14 +1093,14 @@ elif page == "Prescriptions":
 
                 prescribed_dose = st.text_input(
                     "Prescribed Dose",
-                    placeholder="Enter exactly as written by clinician",
+                    placeholder="Enter exactly as written by Doctor",
                 )
 
             with col2:
 
                 frequency = st.text_input(
                     "Frequency",
-                    placeholder="Enter clinician's instructions",
+                    placeholder="Enter Doctor's instructions",
                 )
 
                 duration = st.text_input(
@@ -1133,7 +1133,7 @@ elif page == "Prescriptions":
                     rx_id = execute_query("""
                         INSERT INTO prescriptions (
                             patient_id,
-                            clinician_name,
+                            Doctor_name,
                             prescription_date,
                             medicine_name,
                             prescribed_dose,
@@ -1145,7 +1145,7 @@ elif page == "Prescriptions":
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
                         patient_id,
-                        clinician.strip(),
+                        Doctor.strip(),
                         prescription_date.isoformat(),
                         medicine_name.strip(),
                         prescribed_dose.strip(),
@@ -1185,7 +1185,7 @@ elif page == "Prescriptions":
                 p.prescription_id,
                 pt.full_name,
                 p.prescription_date,
-                p.clinician_name,
+                p.Doctor_name,
                 p.medicine_name,
                 p.prescribed_dose,
                 p.frequency,
@@ -1537,7 +1537,7 @@ elif page == "Safety Review":
                 "Patient ID": rx["patient_id"],
                 "Record": f"Prescription #{rx['prescription_id']}",
                 "Issue": "Dose information is missing",
-                "Review": "Refer to the original clinician-issued prescription.",
+                "Review": "Refer to the original Doctor-issued prescription.",
             })
 
         if not str(rx["frequency"] or "").strip():
@@ -1546,15 +1546,15 @@ elif page == "Safety Review":
                 "Patient ID": rx["patient_id"],
                 "Record": f"Prescription #{rx['prescription_id']}",
                 "Issue": "Frequency information is missing",
-                "Review": "Refer to the original clinician-issued prescription.",
+                "Review": "Refer to the original Doctor-issued prescription.",
             })
 
-        if not str(rx["clinician_name"] or "").strip():
+        if not str(rx["Doctor_name"] or "").strip():
             issues.append({
                 "Patient": name,
                 "Patient ID": rx["patient_id"],
                 "Record": f"Prescription #{rx['prescription_id']}",
-                "Issue": "Clinician name is missing",
+                "Issue": "Doctor name is missing",
                 "Review": "Check the source prescription.",
             })
 

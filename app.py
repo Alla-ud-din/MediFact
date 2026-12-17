@@ -633,9 +633,10 @@ elif page == "Register Patient":
                         phone,
                         email,
                         allergies,
-                        medical_conditions
+                        medical_conditions,
+                        created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     full_name.strip(),
                     dob.isoformat() if dob else None,
@@ -645,6 +646,7 @@ elif page == "Register Patient":
                     email.strip(),
                     allergies.strip(),
                     conditions.strip(),
+                    datetime.now().isoformat(timespec="seconds"),
                 ))
 
                 execute_query("""
